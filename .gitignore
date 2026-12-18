@@ -1,0 +1,15 @@
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+.DS_Store
+
+# dados e resultados de execução
+content/
+resultados/
+saidas/
+cache/
+grafos_cache/
+HeteroRoadNet/
+*.pkl
+*.zip
+*.csv

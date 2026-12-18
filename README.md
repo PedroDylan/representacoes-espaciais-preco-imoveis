@@ -34,3 +34,22 @@ As versões anteriores à v5 não foram guardadas, e os notebooks estão sem out
 4. A seção 9 (GNNs R3 a R5) precisa de GPU e usa o código do [HeteroRoadNet](https://github.com/ArmonGo/HeteroRoadNet), que o notebook clona em um commit fixo.
 
 Os dados e os resultados das execuções não ficam no repositório.
+
+## Créditos
+
+As GNNs R3, R4 e R5 (seção 9 do notebook) usam o código do HeteroRoadNet, dos autores do artigo citado abaixo. Esse código não está neste repositório: o notebook o clona de [ArmonGo/HeteroRoadNet](https://github.com/ArmonGo/HeteroRoadNet) no commit [`015ae0d`](https://github.com/ArmonGo/HeteroRoadNet/tree/015ae0d918ff5614a5797e6e8631a3fe075ae498), fixado para que os resultados sejam reproduzíveis. A licença e os direitos desse código são dos autores.
+
+Referência:
+
+```bibtex
+@article{guo2026heteroroadnet,
+  author    = {Guo, Yameng and vanden Broucke, Seppe},
+  title     = {HeteroRoadNet: A Heterogenous Road-based Graph Neural Network Approach for Property Price Prediction},
+  journal   = {ACM Transactions on Spatial Algorithms and Systems},
+  volume    = {12},
+  number    = {3},
+  articleno = {13},
+  year      = {2026},
+  doi       = {10.1145/3785326}
+}
+```

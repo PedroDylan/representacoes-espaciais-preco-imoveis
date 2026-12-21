@@ -1,5 +1,7 @@
 """Testes sintéticos do notebook (seções 8.1, 8.10 e 9.4). Para rodar: python -m ic_geoai.testes"""
 
+from pathlib import Path
+
 import h3
 import numpy as np
 import pandas as pd
@@ -263,6 +265,45 @@ def testes_itens_2_9():
     print("testes_itens_2_9: todos passaram")
 
 
+def _retomada_do_treino_final(treinar, chamada_que_cai):
+    # Treino final interrompido no meio e retomado do checkpoint tem que dar o mesmo resultado que o treino sem interrupção.
+    import tempfile
+    import utilis
+    from . import grafos
+    from .grafos import ESTUDO_OPTUNA
+    guardado, a_cada, treino = dict(ESTUDO_OPTUNA), grafos.EPOCAS_POR_CHECKPOINT, utilis.train
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            ESTUDO_OPTUNA.update(storage=f"sqlite:///{tmp}/optuna.db", pasta=Path(tmp))
+            grafos.EPOCAS_POR_CHECKPOINT = 2
+            ESTUDO_OPTUNA["nome"] = "referencia"
+            ref, p_ref = treinar()
+            ESTUDO_OPTUNA["nome"] = "interrompido"
+            chamadas = [0]
+
+            def cai(*a, **k):
+                chamadas[0] += 1
+                if chamadas[0] == chamada_que_cai:
+                    raise KeyboardInterrupt
+                return treino(*a, **k)
+
+            utilis.train = cai
+            try:
+                treinar()
+                raise AssertionError("o treino devia ter sido interrompido")
+            except KeyboardInterrupt:
+                pass
+            finally:
+                utilis.train = treino
+            assert grafos._arq_ckpt().exists()
+            ret, p_ret = treinar()
+    finally:
+        ESTUDO_OPTUNA.clear(); ESTUDO_OPTUNA.update(guardado); grafos.EPOCAS_POR_CHECKPOINT = a_cada; utilis.train = treino
+    for k in ("val", "te"):
+        assert ref[k].index.equals(ret[k].index) and np.allclose(ref[k].to_numpy(), ret[k].to_numpy(), atol=1e-6)
+    assert p_ref["epocas_treinadas"] == p_ret["epocas_treinadas"]
+
+
 # 9.4 Testes sintéticos do adaptador (sem OSM): dados, escala, ordem, busca e treino
 def testes_grafos(verbose=True):
     try:
@@ -305,6 +346,8 @@ def testes_grafos(verbose=True):
     pred, params = _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 5, 0, "cpu")
     assert set(pred["te"].index) == set(np.where(s_sub.to_numpy() == 2)[0]) and np.isfinite(pred["te"].to_numpy()).all()
     assert np.isfinite(reverter_alvo(pred["te"].to_numpy(), info)).all(); ok("GNN homogênea: busca, treino, ordem conferida, reversão")
+    _retomada_do_treino_final(lambda: _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 50, 0, "cpu"), 6)
+    ok("GNN homogênea: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
     # grafo heterogêneo sintético (como ComparisonG.dump_road_subg_dataset)
     na = {"road": ["x", "y", "street_count"], "pois": ["x", "y", "p1"], "target": ["x", "y", "train_price"] + feats}
     rd = {k: len(v) for k, v in na.items()}
@@ -325,6 +368,8 @@ def testes_grafos(verbose=True):
         ds[["train_subgs", "val_subgs", "test_subgs"][int(d.loc[r, "split_type"])]].append(data)
     pred, params = _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 3, 16, 0, "cpu")
     assert len(pred["te"]) == int((s_sub == 2).sum()); ok("HeteroRoadNet: busca, treino, ordem das previsões conferida (shuffle=False)")
+    _retomada_do_treino_final(lambda: _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 50, 16, 0, "cpu"), 4)
+    ok("HeteroRoadNet: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
     print("testes_grafos: todos passaram")
 
 

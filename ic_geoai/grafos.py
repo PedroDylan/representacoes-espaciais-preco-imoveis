@@ -202,7 +202,8 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
     return {"cg": cg, "info": info, "pasta": pasta, "alvo_escalado": info["alvo_escalado"], "s": s_sub.to_numpy()}
 
 
-ESTUDO_OPTUNA = {"storage": None, "nome": None}     # definido por rodar_grafos: SQLite no cache (retoma no trial)
+ESTUDO_OPTUNA = {"storage": None, "nome": None, "pasta": None}     # definido por rodar_grafos: SQLite e checkpoints no cache (retoma no trial e na época)
+EPOCAS_POR_CHECKPOINT = 50
 
 
 def _otimizar(objetivo, trials, seed):
@@ -219,6 +220,44 @@ def _otimizar(objetivo, trials, seed):
     return estudo.best_trial.params
 
 
+def _arq_ckpt():
+    if not (ESTUDO_OPTUNA.get("storage") and ESTUDO_OPTUNA.get("pasta") and ESTUDO_OPTUNA.get("nome")):
+        return None
+    return Path(ESTUDO_OPTUNA["pasta"]) / "ckpt_treino" / f"{ESTUDO_OPTUNA['nome']}.pt"
+
+
+def _salvar_ckpt(arq, ep, modelo, otim, melhor, estado, sem, params):
+    import torch
+    arq.parent.mkdir(parents=True, exist_ok=True)
+    tmp = arq.with_name(arq.name + ".tmp")
+    torch.save({"params": params, "ep": ep, "melhor": melhor, "estado": estado, "sem": sem,
+                "modelo": modelo.state_dict(), "otim": otim.state_dict(), "rng": torch.get_rng_state(),
+                "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}, tmp)
+    tmp.replace(arq)
+
+
+def _retomar_ckpt(arq, modelo, otim, params):
+    # Devolve (época inicial, melhor, estado, sem). Sem arquivo, ilegível ou de outros hiperparâmetros: começa do zero.
+    import torch
+    inicio = (0, np.inf, None, 0)
+    if arq is None or not arq.exists():
+        return inicio
+    try:
+        ck = torch.load(arq, map_location="cpu", weights_only=False)
+    except Exception as e:
+        print(f"    checkpoint do treino ilegível ({e}); o treino final recomeça do zero")
+        return inicio
+    if ck["params"] != params:
+        print("    checkpoint do treino é de outros hiperparâmetros; ignorado")
+        return inicio
+    modelo.load_state_dict(ck["modelo"]); otim.load_state_dict(ck["otim"])
+    torch.set_rng_state(ck["rng"])
+    if ck["rng_cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(ck["rng_cuda"])
+    print(f"    treino final retomado da época {ck['ep']}")
+    return ck["ep"], ck["melhor"], ck["estado"], ck["sem"]
+
+
 def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_busca, epocas, paciencia, seed, device):
     import torch, schedulefree
     from model import HomoGNN
@@ -229,8 +268,10 @@ def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_bus
     modelo = HomoGNN(params["out_channels_layer1"], params["dropout_layer1"], params["out_channels_layer2"],
                      params["dropout_layer2"], params["lin_channels"]).to(device)
     otim = schedulefree.AdamWScheduleFree(modelo.parameters(), lr=params["lr"])
-    melhor, estado, sem = np.inf, None, 0
-    for ep in range(epocas):
+    arq = _arq_ckpt()
+    ini, melhor, estado, sem = _retomar_ckpt(arq, modelo, otim, params)
+    ep = ini - 1
+    for ep in range(ini, epocas):
         train(modelo, device, otim, dataloader=None, data=tr_g, loss_f=mape)
         v = float(evaluate(modelo, device, otim, dataloader=None, data=val_g, loss_f=mape))   # só validação
         if v < melhor:
@@ -239,6 +280,8 @@ def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_bus
             sem += 1
             if sem >= paciencia:
                 break
+        if arq is not None and (ep + 1) % EPOCAS_POR_CHECKPOINT == 0:
+            _salvar_ckpt(arq, ep + 1, modelo, otim, melhor, estado, sem, params)
     modelo.load_state_dict(estado); modelo.eval(); otim.eval()
     saida = {}
     nid = np.asarray(ordem)
@@ -269,8 +312,10 @@ def _treinar_hetero(dataset, s, alvo_esc, trials, epocas_busca, epocas, pacienci
                        params["target_out_channels"], params["target_drop_out"], params["road_out_channels"],
                        params["road_drop_out"], params["all_out_channels"], params["all_drop_out"]).to(device)
     otim = schedulefree.AdamWScheduleFree(modelo.parameters(), lr=params["lr"])
-    melhor, estado, sem = np.inf, None, 0
-    for ep in range(epocas):
+    arq = _arq_ckpt()
+    ini, melhor, estado, sem = _retomar_ckpt(arq, modelo, otim, params)
+    ep = ini - 1
+    for ep in range(ini, epocas):
         train(modelo, device, otim, dataloader=tr, data=None, loss_f=mape)
         v = float(evaluate(modelo, device, otim, dataloader=va, data=None, loss_f=mape)[0])
         if v < melhor:
@@ -279,6 +324,8 @@ def _treinar_hetero(dataset, s, alvo_esc, trials, epocas_busca, epocas, pacienci
             sem += 1
             if sem >= paciencia:
                 break
+        if arq is not None and (ep + 1) % EPOCAS_POR_CHECKPOINT == 0:
+            _salvar_ckpt(arq, ep + 1, modelo, otim, melhor, estado, sem, params)
     modelo.load_state_dict(estado)
     saida = {}
     for nome, ld, part in (("val", va, 1), ("te", te, 2)):
@@ -349,6 +396,7 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     if pend:
         print(f"    grafos prontos em {tempo_grafos:.0f} s")
     ESTUDO_OPTUNA["storage"] = f"sqlite:///{Path(pasta).resolve() / 'optuna.db'}"
+    ESTUDO_OPTUNA["pasta"] = Path(pasta).resolve()
     for v in pend:
         t0 = time.time()
         ESTUDO_OPTUNA["nome"] = f"{divisao}_{rep_i}_{len(sub)}_{v}"
@@ -360,6 +408,9 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
                        "melhores_params": json.dumps(r["params"], default=str), "tempo_s": round(time.time() - t0, 1), "tempo_grafos_s": tempo_grafos,
                        **{"teste_" + k: x for k, x in m_te.items()}, **{"val_" + k: x for k, x in m_va.items()}})
         pickle.dump((linhas[-1], pt), open(arq_v(v), "wb"))      # salva já, variante a variante
+        print(f"    {v}: MAPE de teste {m_te['MAPE']:.2f} | validação {m_va['MAPE']:.2f} | {linhas[-1]['tempo_s']:.0f} s")
+        if _arq_ckpt() is not None:
+            _arq_ckpt().unlink(missing_ok=True)
     # referência tabular na mesma subamostra e partição
     DIVISAO_PRONTA[seed] = s_sub
     cfg_ref = dict(cfg, divisoes=["pronta"], n_repeticoes=1, seed=seed, checkpoint=False)

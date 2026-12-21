@@ -1,0 +1,13 @@
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+h3
+lightgbm
+xgboost
+pyproj
+tabulate
+mgwr
+pykrige
+osmnx>=2.0

@@ -13,3 +13,8 @@ HeteroRoadNet/
 *.pkl
 *.zip
 *.csv
+
+# saídas do modo fumaça
+resultados_fumaca/
+saidas_fumaca/
+grafos_cache_fumaca/

@@ -1,0 +1,336 @@
+"""Testes sintéticos do notebook (seções 8.1, 8.10 e 9.4). Para rodar: python -m ic_geoai.testes"""
+
+import h3
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import ParameterGrid
+
+from .complementares import (
+    decomposicao_variacao, defasagem_datas, delta_por_janela, erro_por_observaveis, ganho_da_localizacao,
+    mape_na_faixa, sensibilidade_margem, tabela_janelas,
+)
+from .config import CONFIG
+from .dados import adicionar_grupos, preparar_df
+from .divisoes import META_DIV, _anel, celulas_h3, dividir
+from .estatistica import (
+    bootstrap_cluster_pareado, bootstrap_pareado, decidir, iaao, metricas, moran_i_pesos, quintis_previstos,
+)
+from .executor import executar_sem_tocar_duan
+from .grafos import (
+    _treinar_hetero, _treinar_homo, dados_para_hrn, fabrica_dataload, preparar_hrn, reverter_alvo,
+)
+from .modelos import (
+    MODELOS, ModeloGWR, ModeloKNN, ModeloKrigagem, ModeloRidgeEspacial, ModeloTabular, _ridge, _saida,
+    registrar_modelos,
+)
+from .representacoes import (
+    CodificadorAlvo, R6Spectral2Vec, RNenhuma, RUnidadeCod, dobras_internas, montar_representacoes,
+)
+
+
+# Testes de divisões, codificação, baselines, R6, estatística, IAAO e Moran (dados sintéticos; rodam em segundos)
+def _cidade_teste(n_coords=900, por_coord=3, seed=0, ruido=0.1):
+    rng = np.random.default_rng(seed)
+    lat = rng.uniform(-3.85, -3.70, n_coords); lon = rng.uniform(-38.60, -38.45, n_coords)
+    d = pd.DataFrame({"lat": np.repeat(lat, por_coord), "lon": np.repeat(lon, por_coord)})
+    d["data"] = pd.Timestamp("2022-01-01") + pd.to_timedelta(rng.integers(0, 1500, len(d)), unit="D")
+    d["area_m2"] = rng.uniform(40, 200, len(d)); d["idade_anos"] = rng.uniform(0, 40, len(d))
+    d["bairro"] = rng.choice([f"B{i}" for i in range(12)], len(d)); d["id_imovel"] = [f"i{i}" for i in range(len(d))]
+    d = d.sort_values("data").reset_index(drop=True)
+    d = preparar_df(d); d = adicionar_grupos(d, 0)
+    sup = np.sin(d["x"] / 2500) + np.cos(d["y"] / 3500)
+    d["preco"] = np.exp(7 + 0.5 * sup + rng.normal(0, ruido, len(d)))
+    return d
+
+
+def testes_v5(verbose=True):
+    cfg = dict(CONFIG, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=1, buffer_h3_res=9, te_folds="agrupado",
+               cols_atributos=["area_m2", "idade_anos"], col_unidade="bairro", n_boot=300, seed=1,
+               corte_quantis_apos_split=True, grupo_coord=True, duan_smearing=True, r6_componente_conexa=True,
+               r6_treino_mesmo_procedimento=True)
+    d = _cidade_teste()
+    ok = lambda nome: print("  ok:", nome) if verbose else None
+
+    # Divisões
+    s = dividir(d, "blocos_h3", cfg, 1)
+    assert set(s.unique()) <= {-1, 0, 1, 2} and (s == 0).any() and (s == 2).any()
+    c7 = celulas_h3(d, 7)
+    assert not (set(c7[s == 0]) & set(c7[s == 2])), "célula compartilhada entre treino e teste"
+    fina = celulas_h3(d, 9); proib = _anel(fina[(s > 0).to_numpy()], 1)
+    assert not (set(fina[(s == 0).to_numpy()]) & proib), "linha de treino dentro do anel de buffer"
+    assert META_DIV[("blocos_h3", 1)]["descartados_buffer"] == int((s == -1).sum()); ok("blocos H3 com buffer")
+    s = dividir(d, "grupo_coord", cfg, 1)
+    assert not (set(d.loc[s == 0, "grupo_coord"]) & set(d.loc[s == 2, "grupo_coord"])), "coordenada compartilhada"; ok("grupo_coord disjunto")
+    s0 = dividir(d, "temporal_movel", cfg, 1); s1 = dividir(d, "temporal_movel_excl", cfg, 1)
+    assert (set(d.loc[s0 == 0, "grupo_coord"]) & set(d.loc[s0 == 2, "grupo_coord"])), "teste exige coordenadas repetidas"
+    ct = set(d.loc[s1 == 2, "grupo_coord"])
+    assert not (set(d.loc[s1.isin([0, 1]), "grupo_coord"]) & ct), "coordenada do teste na temporal com exclusão"
+    assert (s1 == 2).sum() == (s0 == 2).sum(); ok("temporal com exclusão de coordenadas")
+    # Codificação agrupada, sem vazamento e categoria não vista
+    s = dividir(d, "blocos_h3", cfg, 1); tr = d[s == 0]
+    dob = dobras_internas(tr, "blocos_h3", cfg)
+    g = celulas_h3(tr, 7)
+    for i_aj, i_ap in dob:
+        assert not (set(g[i_aj]) & set(g[i_ap])), "grupo na dobra de ajuste e de aplicação"
+    cod = CodificadorAlvo(); z = np.log(tr["preco"].to_numpy()); cats = tr["bairro"].to_numpy()
+    oof = cod.ajustar_transformar(cats, z, 0, dob)
+    z2 = z.copy(); z2[dob[0][1]] *= 5                  # muda o preço das linhas da 1ª dobra de aplicação
+    oof2 = CodificadorAlvo().ajustar_transformar(cats, z2, 0, dob)
+    assert np.allclose(oof[dob[0][1]], oof2[dob[0][1]]), "a codificação de uma linha usa o preço do seu próprio grupo"
+    assert abs(cod.transformar(np.array(["categoria_nova"]))[0] - cod.global_) < 1e-12, "categoria não vista deve dar a média global"
+    assert cod.frac_nv_ == 1.0; ok("codificação sem vazamento / categoria não vista")
+    tdob = dobras_internas(tr, "temporal_movel", cfg)
+    assert len(tdob[0][0]) == 0 and all(d.loc[tr.index[a], "data"].max() <= d.loc[tr.index[b], "data"].min() for a, b in tdob[1:]); ok("dobras temporais progressivas")
+    # Baselines
+    s = dividir(d, "grupo_coord", cfg, 1); tr_, va_, te_ = d[s == 0], d[s == 1], d[s == 2]
+    X = lambda x: x[["area_m2", "idade_anos", "x", "y"]].to_numpy(); cols = ["area_m2", "idade_anos", "x", "y"]
+    knn = ModeloKNN("k", 10, unico=True); knn.cols = cols
+    rg = ModeloTabular("Ridge", _ridge, {"alpha": [1.0]}); rg.cols = cols
+    a = knn.ajustar_e_prever(X(tr_), tr_["preco"].to_numpy(), X(va_), va_["preco"].to_numpy(), X(te_), cfg, 0)
+    b = rg.ajustar_e_prever(X(tr_), tr_["preco"].to_numpy(), X(va_), va_["preco"].to_numpy(), X(te_), cfg, 0)
+    assert metricas(te_["preco"], a["pred_te"])["MAPE"] < metricas(te_["preco"], b["pred_te"])["MAPE"], "kNN deveria vencer o Ridge linear em superfície suave"
+    sp = ModeloRidgeEspacial("sp", "splines", {"alpha": [0.01]}); sp.cols = cols
+    c = sp.ajustar_e_prever(X(tr_), tr_["preco"].to_numpy(), X(va_), va_["preco"].to_numpy(), X(te_), cfg, 0)
+    assert metricas(te_["preco"], c["pred_te"])["MAPE"] < metricas(te_["preco"], b["pred_te"])["MAPE"] / 2, "splines devem reproduzir a superfície conhecida"
+    saida = _saida(cfg, va_["preco"].to_numpy(), np.log(va_["preco"].to_numpy()), np.log(te_["preco"].to_numpy()), {}, 1)
+    assert abs(saida["fator_duan"] - 1) < 1e-12; ok("kNN > Ridge linear, splines, Duan = 1 sem ruído")
+    assert min(12, len(list(ParameterGrid(MODELOS["XGBoost"].grade)))) == 12; ok("orçamento igual")
+    # GWR e krigagem em superfície espacial conhecida
+    cg = dict(cfg, gwr_krig_max_treino=1200)
+    cols2 = ["area_m2", "idade_anos", "x", "y"]
+    for M_ in (ModeloGWR(), ModeloKrigagem()):
+        M_.cols = cols2
+        o = M_.ajustar_e_prever(X(tr_), tr_["preco"].to_numpy(), X(va_), va_["preco"].to_numpy(), X(te_), cg, 0)
+        assert metricas(te_["preco"], o["pred_te"])["MAPE"] < metricas(te_["preco"], b["pred_te"])["MAPE"], f"{M_.nome} deveria vencer o Ridge linear em superfície suave"
+    ok(f"GWR e krigagem vencem o Ridge linear em superfície suave")
+    # robustez do GWR: coordenadas repetidas, dummies
+    # localmente constantes e covariáveis do teste muito fora da faixa do treino
+    rg = np.random.default_rng(5); ng = 900
+    xy_ = np.repeat(rg.uniform(0, 8000, (ng // 3, 2)), 3, axis=0)
+    area_ = rg.uniform(40, 200, ng); dum_ = (rg.random(ng) < 0.1) * (xy_[:, 0] > 6000)
+    preco_ = 3000 * np.exp(0.002 * area_ / 10 + xy_[:, 0] / 20000) * rg.lognormal(0, 0.15, ng)
+    colsg = ["area_m2", "dummy", "x", "y"]
+    Xg = np.c_[area_, dum_, xy_]
+    Xte_g = Xg[:200].copy(); Xte_g[:, 0] = 1e6                       # área absurda no teste
+    og = ModeloGWR(); og.cols = colsg
+    rg_ = og.ajustar_e_prever(Xg[200:], preco_[200:], Xg[:100], preco_[:100], Xte_g, dict(cfg, gwr_krig_max_treino=700), 0)
+    assert np.isfinite(rg_["pred_te"]).all() and rg_["pred_te"].max() < 5 * preco_.max(), "GWR extrapolou fora da faixa do treino"
+    ok("GWR robusto (coordenadas repetidas, dummies constantes, covariável fora da faixa)")
+    # R6 com duas regiões distantes
+    rng = np.random.default_rng(3)
+    dd = pd.DataFrame({"x": np.r_[rng.uniform(0, 3000, 200), rng.uniform(60000, 63000, 200)],
+                       "y": np.r_[rng.uniform(0, 3000, 200), rng.uniform(0, 3000, 200)],
+                       "area_m2": 50.0, "idade_anos": 5.0})
+    r6 = R6Spectral2Vec(dict(cfg, r6_componente_conexa=True), 4, 8)
+    Xr = r6.ajustar_transformar_treino(dd, 0)
+    assert r6.info_["r6_comp_antes"] == 2 and r6.info_["r6_comp_depois"] == 1 and np.isfinite(Xr.to_numpy()).all(); ok("R6 detecta e trata componentes")
+    # Estatística
+    rng = np.random.default_rng(0)
+    r = bootstrap_cluster_pareado(np.ones(60), np.ones(60), np.repeat(np.arange(6), 10), n=300)
+    assert r["delta"] == 0 and decidir(r, 0.25) == "equivalente"
+    # decisão usa Holm: IC95 que exclui zero, mas p_holm alto, não é "diferente"
+    rr = {"delta": 0.5, "ic95": (0.1, 0.9), "ic90": (0.2, 0.8), "p": 0.02, "n_clusters": 10}
+    assert decidir(rr, 0.25, p_holm=0.8) == "inconclusivo", "decidir ignorou o Holm"
+    assert decidir(rr, 0.25, p_holm=0.01) == "diferente"
+    assert decidir(rr, 0.25) == "diferente"                      # sem p_holm: IC95 sem ajuste
+    rq = {"delta": 0.02, "ic95": (-0.1, 0.14), "ic90": (-0.08, 0.12), "p": 0.7, "n_clusters": 10}
+    assert decidir(rq, 0.25, p_holm=1.0) == "equivalente"
+    cl = np.repeat(np.arange(40), 10); u = rng.normal(0, 1, 40)[cl]
+    dlt = 0.7 + u + rng.normal(0, 0.3, 400)
+    r = bootstrap_cluster_pareado(dlt, np.zeros(400), cl, n=500); assert abs(r["delta"] - dlt.mean()) < 1e-9
+    cobre, larg_c, larg_s = 0, [], []
+    for sim in range(200):
+        G, m = 30, 8; cl = np.repeat(np.arange(G), m)
+        d_ = 0.5 + rng.normal(0, 1, G)[cl] + rng.normal(0, 0.3, G * m)
+        rc = bootstrap_cluster_pareado(d_, np.zeros(len(d_)), cl, n=300, seed=sim)
+        _, ic_s = bootstrap_pareado(d_, np.zeros(len(d_)), n_boot=300, seed=sim)
+        cobre += rc["ic95"][0] <= 0.5 <= rc["ic95"][1]; larg_c.append(np.diff(rc["ic95"])[0]); larg_s.append(ic_s[1] - ic_s[0])
+    assert cobre / 200 >= 0.90, f"cobertura do IC por cluster = {cobre/200:.2f}"
+    assert np.mean(larg_c) > np.mean(larg_s), "IC por cluster deveria ser mais largo que o simples"
+    if verbose: print(f"  ok: bootstrap por cluster (cobertura {cobre/200:.2f}; largura {np.mean(larg_c):.2f} vs {np.mean(larg_s):.2f})")
+    # IAAO
+    y = rng.uniform(100, 1000, 500)
+    m_ = iaao(y, 0.9 * y); assert m_["COD"] < 1e-9 and abs(m_["PRD"] - 1) < 1e-9 and abs(m_["PRB"]) < 1e-9
+    m_ = iaao(y, y ** 0.8 * 3); assert m_["PRD"] > 1 and m_["PRB"] < 0
+    qt = quintis_previstos(y, y * np.exp(rng.normal(0, .1, 500))); assert len(qt) == 5; ok("IAAO (razão constante; viés regressivo)")
+    # Moran
+    co = rng.uniform(0, 1000, (600, 2))
+    I, p = moran_i_pesos(co, rng.normal(0, 1, 600), 8, "knn", 199); assert abs(I) < 0.1 and p > 0.01
+    I, p = moran_i_pesos(co, co[:, 0] / 100, 8, "idw", 199); assert I > 0.8 and p <= 0.01; ok("Moran (ruído ~0; tendência alta)")
+    print("testes_v5: todos passaram")
+
+
+# Testes sintéticos das análises complementares (rodam em segundos)
+def testes_itens_2_9():
+    cfg = dict(CONFIG, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=0, te_folds="agrupado", cols_atributos=["area_m2", "idade_anos"],
+               col_unidade="bairro", n_boot=300, seed=1, corte_quantis_apos_split=True, grupo_coord=True, n_repeticoes=3,
+               divisoes=["temporal_movel"], sens_modelos=["LightGBM"], sens_divisoes=["temporal_movel", "blocos_h3"], sens_n_rep=2)
+    d = _cidade_teste(n_coords=900, por_coord=3, seed=4)
+    # --- item 4: codificação com célula-mãe
+    c7 = celulas_h3(d, 9); pai = np.array([h3.cell_to_parent(c, 7) for c in c7]); z = np.log(d["preco"].to_numpy())
+    cod = CodificadorAlvo(m=10.0)
+    g_ = celulas_h3(d, 7)
+    from sklearn.model_selection import GroupKFold as _GKF
+    dob = list(_GKF(5).split(np.arange(len(d)), groups=g_))
+    oof = cod.ajustar_transformar(c7, z, 0, dob, pais=pai)
+    z2 = z.copy(); z2[dob[0][1]] *= 5
+    oof2 = CodificadorAlvo(m=10.0).ajustar_transformar(c7, z2, 0, dob, pais=pai)
+    assert np.allclose(oof[dob[0][1]], oof2[dob[0][1]]), "fallback por célula-mãe vazou o preço da própria dobra"
+    nova = np.array(["8980e1d0cb3ffff"]); pai_vista = np.array([pai[0]])
+    esperado = (cod.tab_pai_.loc[pai[0], "sum"] + 10 * cod.global_) / (cod.tab_pai_.loc[pai[0], "count"] + 10)
+    assert abs(cod.transformar(nova, pai_vista)[0] - esperado) < 1e-9, "célula não vista deve receber a média suavizada da mãe"
+    assert abs(cod.transformar(nova, np.array(["x"]))[0] - cod.global_) < 1e-9, "mãe também não vista: média global"
+    assert abs(cod.transformar(nova)[0] - cod.global_) < 1e-9
+    # padrão inalterado
+    a = CodificadorAlvo().ajustar_transformar(c7, z, 0, dob); b = CodificadorAlvo().ajustar_transformar(c7, z, 0, dob, pais=None)
+    assert np.allclose(a, b); print("  ok: item 4, fallback por célula-mãe (sem vazamento; padrão inalterado)")
+    # --- item 7: Ridge com dummies de bairro
+    rng = np.random.default_rng(2)
+    d["bairro"] = rng.choice([f"B{i}" for i in range(12)], len(d))
+    ef = {b: rng.normal(0, 0.5) for b in d["bairro"].unique()}
+    d["preco"] = np.exp(7 + d["bairro"].map(ef).to_numpy() + 0.002 * d["area_m2"] + rng.normal(0, 0.05, len(d)))
+    s = dividir(d, "temporal_movel", cfg, cfg["seed"])
+    tr, va, te = d[s == 0], d[s == 1], d[s == 2]
+    rep = RUnidadeCod(cfg); Xtr = rep.ajustar_transformar_treino(tr, 0)
+    cols = [c for c in Xtr.columns]
+    mb = ModeloRidgeEspacial("b", "unidadeonehot", {"alpha": [1.0]}); mb.cols = cols
+    ml = ModeloTabular("Ridge", _ridge, {"alpha": [1.0]}); ml.cols = [c for c in cols if c != "unidade_cod"]
+    XT = lambda x, c: x[c].to_numpy()
+    ob = mb.ajustar_e_prever(Xtr[cols].to_numpy(), tr["preco"].to_numpy(), rep.transformar(va)[cols].to_numpy(), va["preco"].to_numpy(), rep.transformar(te)[cols].to_numpy(), cfg, 0)
+    Xl = RNenhuma(cfg); Xl_tr = Xl.ajustar_transformar_treino(tr, 0)
+    ol = ml.ajustar_e_prever(Xtr[ml.cols].to_numpy(), tr["preco"].to_numpy(), rep.transformar(va)[ml.cols].to_numpy(), va["preco"].to_numpy(), rep.transformar(te)[ml.cols].to_numpy(), cfg, 0)
+    mb_, ml_ = metricas(te["preco"], ob["pred_te"])["MAPE"], metricas(te["preco"], ol["pred_te"])["MAPE"]
+    assert mb_ < 0.5 * ml_, f"Ridge com dummies de bairro ({mb_:.1f}) deveria vencer o Ridge sem bairro ({ml_:.1f})"
+    te2 = te.assign(bairro="Bnovo"); assert (rep.transformar(te2)["unidade_cod"] == -1).all()
+    assert np.isfinite(mb.ajustar_e_prever(Xtr[cols].to_numpy(), tr["preco"].to_numpy(), rep.transformar(va)[cols].to_numpy(), va["preco"].to_numpy(), rep.transformar(te2)[cols].to_numpy(), cfg, 0)["pred_te"]).all()
+    print(f"  ok: item 7, Ridge com dummies de bairro ({mb_:.1f}%) x Ridge sem bairro ({ml_:.1f}%); bairro novo tratado")
+    # --- item 5: MAE nos quintis previstos
+    y_ = rng.uniform(100, 1000, 300); qt = quintis_previstos(y_, y_ * np.exp(rng.normal(0, .1, 300)))
+    assert "MAE" in qt and (qt["MAE"] > 0).all(); print("  ok: item 5, MAE nos quintis do valor previsto")
+    # --- item 8: janelas e defasagem
+    tj = tabela_janelas(d, cfg)
+    assert len(tj) == 3 and (abs(tj["pct_teste_da_base"] - 10.0) < 0.1).all(), "a janela de teste deve ter metade da fração de teste (10%)"
+    d_l = d.assign(data_transacao=d["data"] - pd.to_timedelta(26, unit="D"))
+    d_l.loc[d_l.index[::9], "data_transacao"] = pd.NaT
+    dd = defasagem_datas(d_l, cfg)
+    assert dd["resumo"]["mediana"].iloc[0] == 26 and 0 < dd["resumo"]["pct_da_base"].iloc[0] < 100
+    assert (dd["troca_de_particao"]["treino_val_com_transacao_dentro_ou_apos_o_teste"] == 0).all()   # a transação vem antes do cadastro
+    d_n = d_l.assign(data_transacao=d_l["data"] + pd.to_timedelta(40, unit="D"))                         # transação depois do cadastro
+    dn = defasagem_datas(d_n, cfg); assert (dn["troca_de_particao"]["treino_val_com_transacao_dentro_ou_apos_o_teste"] >= 0).all()
+    print("  ok: item 8, janelas de 10% e defasagem de datas")
+    # --- item 6: decomposição e margem
+    linhas = []
+    for j in range(4):
+        for ri, rn in enumerate(["R0_coords", "R1_h3r8", "R2_unidade"]):
+            for mi, mn in enumerate(["Ridge", "RandomForest", "LightGBM", "XGBoost"]):
+                linhas.append({"divisao": "x", "repeticao": j, "representacao": rn, "modelo": mn, "teste_MAPE": 20 + j + (8 if mn == "Ridge" else 0) + 0.2 * ri + 0.5 * mi})
+    dv = decomposicao_variacao(pd.DataFrame(linhas))
+    assert dv.loc[dv.modelos == "com Ridge", "pct_modelo"].iloc[0] > 90 and dv.loc[dv.modelos == "só árvores", "n_modelos"].iloc[0] == 3
+    comp_t = pd.DataFrame({"divisao": ["a", "a", "a"], "decisao": ["inconclusivo", "diferente", "inconclusivo"],
+                           "ic90_lo": [-0.1, 0.2, -0.6], "ic90_hi": [0.1, 0.5, 0.7]})
+    sm = sensibilidade_margem(comp_t, [0.25, 1.0])
+    assert sm.loc[sm.margem_pp == 0.25, "equivalente"].iloc[0] == 1 and sm.loc[sm.margem_pp == 1.0, "equivalente"].iloc[0] == 2
+    print("  ok: item 6, decomposição modelo x representação e sensibilidade da margem")
+    # --- itens 3, 5 e 6 com previsões de verdade (R_nenhuma x R0 x R6), temporal e blocos
+    d = _cidade_teste(n_coords=900, por_coord=3, seed=4)
+    d["bairro"] = rng.choice([f"B{i}" for i in range(12)], len(d))
+    d["tipo_imovel"] = np.where(rng.random(len(d)) < 0.5, "casa", "apartamento")
+    cfg2 = dict(cfg, divisoes=["temporal_movel", "blocos_h3"], n_repeticoes=3, n_iter_busca=2, modo="completo", baselines=True, tost=True, margem_equiv_pp=0.25,
+                bootstrap="cluster", h3_resolucoes=[8], te_fallback=None)
+    reps_ = {k: v for k, v in montar_representacoes(cfg2, pd.DataFrame({"lat": [-3.7], "lon": [-38.5], "categoria": ["comercio"]})).items() if k in ("R_nenhuma", "R0_coords", "R2_unidade")}
+    mods_ = {k: MODELOS[k] for k in ("Ridge", "LightGBM")}
+    comb_ = [(r, m) for r in reps_ for m in mods_]
+    import contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        res_, prev_ = executar_sem_tocar_duan(d, dict(cfg2, checkpoint=False), reps_, mods_, comb_)
+    gl, dc = ganho_da_localizacao(prev_, d, cfg2, res_)
+    lin = gl[(gl.divisao == "temporal_movel") & (gl.modelo == "LightGBM") & (gl.comparacao == "R_nenhuma -> R0_coords")]
+    assert len(lin) == 1 and lin["delta_MAPE_pp"].iloc[0] > 0 and lin["decisao"].iloc[0] == "diferente", "a localização deveria ajudar na superfície sintética"
+    assert (dc["ganho_total_pp"] > 0).all(), "o ganho total sobre a base sem localização deveria ser positivo na superfície sintética"
+    assert np.allclose(dc["ganho_alem_das_coordenadas_pp"], dc["ganho_total_pp"] - dc["ganho_so_com_coordenadas_pp"], atol=0.02)   # pode ser negativo: a validação escolhe a representação, o teste decide
+    dj = delta_por_janela(prev_, d, cfg2, res_); assert {"media_pp", "dp_entre_janelas_pp", "ref_vence_em"} <= set(dj.columns)
+    eo = erro_por_observaveis(prev_, d, cfg2, "temporal_movel", "R0_coords", "LightGBM")
+    k_tipo = next(k for k in eo if k.startswith("tipo do imóvel"))
+    assert abs(eo[k_tipo]["n"].sum() - sum(len(p) for k, p in prev_.items() if k[0] == "temporal_movel" and k[2:] == ("R0_coords", "LightGBM"))) < 1
+    dm = pd.DataFrame({"preco": [100.0, 100.0, 100.0, 1.0]})                  # 1 linha extrema (valor 1) fora da faixa [50, 200]
+    pm = {("temporal_movel", 0, "R", "M"): pd.Series([100.0] * 4, index=dm.index)}
+    rm = pd.DataFrame({"divisao": ["temporal_movel"], "repeticao": [0], "q_lo": [50.0], "q_hi": [200.0]})
+    mf = mape_na_faixa(pm, dm, dict(cfg2, col_alvo="preco"), rm)
+    assert abs(mf["MAPE_todo"].iloc[0] - 2475.0) < 1e-6 and mf["MAPE_na_faixa"].iloc[0] == 0 and mf["pct_teste_fora"].iloc[0] == 25.0
+    qs = erro_por_observaveis(prev_, d, cfg2, "temporal_movel", "R0_coords", "LightGBM")["área (quintis, m²)"]["area_m2"].tolist()
+    assert qs == sorted(qs), "quintis fora de ordem"
+    print("  ok: itens 3, 5, 6 e 2 sobre previsões reais (sintéticas)")
+    print("testes_itens_2_9: todos passaram")
+
+
+# 9.4 Testes sintéticos do adaptador (sem OSM): dados, escala, ordem, busca e treino
+def testes_grafos(verbose=True):
+    try:
+        import torch, rustworkx as rx
+        preparar_hrn()
+        from graphoperation import to_pyg
+        from utilis import ScaleTransformer
+    except Exception as e:
+        print("testes_grafos pulado (dependências do HeteroRoadNet ausentes):", e); return
+    ok = lambda n: print("  ok:", n) if verbose else None
+    cfg = dict(CONFIG, cols_atributos=["area_m2", "idade_anos"], taxas=(0.7, 0.1, 0.2), seed=1, modo="fumaca")
+    df = _cidade_teste(n_coords=500, por_coord=2, seed=5)
+    s = dividir(df, "grupo_coord", cfg, 1)
+    sub, s_sub = dados_para_hrn(df, s, cfg, 600, seed=1)
+    assert len(sub) <= 603 and set(s_sub.unique()) == {0, 1, 2}
+    assert not (set(sub.loc[s_sub == 0, "grupo_coord"]) & set(sub.loc[s_sub == 2, "grupo_coord"])); ok("subamostra proporcional e disjunta")
+    dataload_f, info = fabrica_dataload(sub, s_sub, cfg)
+    d, (lat, lon, raio, crs) = dataload_f(split_rate=(0.7, 0.1, 0.2), scale=True, add_train_price=True)
+    tr = d["split_type"] == 0
+    assert abs(d.loc[tr, "regression_target"].min() - 0.01) < 1e-9 and abs(d.loc[tr, "regression_target"].max() - 1.01) < 1e-9
+    assert np.allclose(reverter_alvo(d["regression_target"], info), sub[cfg["col_alvo"]].to_numpy())
+    assert d.loc[~tr, "train_price"].nunique() == 1 and np.allclose(d.loc[tr, "train_price"], d.loc[tr, "regression_target"]); ok("escala MinMax + 0,01 do repositório e reversão")
+    # grafo homogêneo sintético (como ComparisonG.homograph)
+    feats = ["area_m2", "idade_anos"]; n = len(d); rng = np.random.default_rng(0)
+    perm = rng.permutation(n)                                  # ordem dos nós diferente da ordem das linhas
+    G = rx.PyGraph(); ids = {}
+    for r in perm:
+        ids[r] = G.add_node({**{k: float(d.loc[r, k]) for k in ["x", "y"] + feats}, "split_type": int(d.loc[r, "split_type"]),
+                             "regression_target": float(d.loc[r, "regression_target"]), "nid": int(r)})
+    xy, st = d[["x", "y"]].to_numpy(), d["split_type"].to_numpy(); trn = np.where(st == 0)[0]
+    from scipy.spatial import cKDTree
+    arv = cKDTree(xy[trn])
+    for r in range(n):
+        dist, j = arv.query(xy[r], k=4)
+        for dd, jj in zip(dist, j):
+            if trn[jj] != r:
+                G.add_edge(ids[r], ids[trn[jj]], {"weight": float(max(dd, 1.0))})
+    tr_g, val_g, test_g = to_pyg(G, "homo", ["x", "y"] + feats, "weight", None, ScaleTransformer(), None)
+    ordem = np.array([G[i]["nid"] for i in G.node_indices()])
+    pred, params = _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 5, 0, "cpu")
+    assert set(pred["te"].index) == set(np.where(s_sub.to_numpy() == 2)[0]) and np.isfinite(pred["te"].to_numpy()).all()
+    assert np.isfinite(reverter_alvo(pred["te"].to_numpy(), info)).all(); ok("GNN homogênea: busca, treino, ordem conferida, reversão")
+    # grafo heterogêneo sintético (como ComparisonG.dump_road_subg_dataset)
+    na = {"road": ["x", "y", "street_count"], "pois": ["x", "y", "p1"], "target": ["x", "y", "train_price"] + feats}
+    rd = {k: len(v) for k, v in na.items()}
+    esc = ScaleTransformer({"road_coords": xy, "length": np.linspace(1, 500, 50).reshape(-1, 1)})
+    ds = {"train_subgs": [], "val_subgs": [], "test_subgs": []}
+    for r in range(len(d)):
+        g = rx.PyGraph(); rds = []
+        for _ in range(6):
+            p = xy[rng.integers(0, len(xy))]; rds.append(g.add_node({"x": float(p[0]), "y": float(p[1]), "street_count": 3, "node_label": "road"}))
+        for a, b in zip(rds[:-1], rds[1:]): g.add_edge(a, b, {"length": float(rng.uniform(5, 400))})
+        for _ in range(2):
+            q = g.add_node({"x": float(xy[r][0]) + 5, "y": float(xy[r][1]) + 5, "p1": 1.0, "node_label": "pois"}); g.add_edge(q, rds[0], {"length": 20.0})
+        row = {"x": float(xy[r][0]), "y": float(xy[r][1]), "train_price": float(d.loc[r, "train_price"]), **{k: float(d.loc[r, k]) for k in feats}}
+        t = g.add_node({**row, "node_label": "target"}); g.add_edge(t, rds[1], {"length": 30.0})
+        g.attrs = {"y": float(d.loc[r, "regression_target"]), "split_type": float(d.loc[r, "split_type"]), "radius": 1000.0,
+                   "target_feats": str({k: v for k, v in row.items()})}
+        data = to_pyg(g, "hetero", na, "length", rd, esc, "length")
+        ds[["train_subgs", "val_subgs", "test_subgs"][int(d.loc[r, "split_type"])]].append(data)
+    pred, params = _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 3, 16, 0, "cpu")
+    assert len(pred["te"]) == int((s_sub == 2).sum()); ok("HeteroRoadNet: busca, treino, ordem das previsões conferida (shuffle=False)")
+    print("testes_grafos: todos passaram")
+
+
+if __name__ == "__main__":
+    registrar_modelos(CONFIG)
+    testes_v5()
+    testes_itens_2_9()
+    if CONFIG.get("rodar_grafos"):
+        testes_grafos()

@@ -25,7 +25,23 @@ HRN_VARIANTES = {                       # variante -> (arquivo gerado pelo Compa
     "homo_via":            ("homo_length_data.pt",        (False, True)),
     "homo_euclidiano_poi": ("homo_euclidean_poi_data.pt", (True, False)),
     "homo_via_poi":        ("homo_length_poi_data.pt",    (True, True)),
+    # ablação: o mesmo grafo sem nenhuma aresta (cada imóvel só enxerga as próprias variáveis); reaproveita o arquivo da versão com arestas
+    "homo_euclidiano_sem_arestas":     ("homo_euclidean_data.pt",     (False, False)),
+    "homo_euclidiano_poi_sem_arestas": ("homo_euclidean_poi_data.pt", (True, False)),
 }
+
+
+def _arquivo_da_variante(v):
+    return "hetero_travel_length.pt" if v == "hetero" else HRN_VARIANTES[v][0]
+
+
+def sem_arestas(g):
+    # Mesmo grafo, nós e variáveis, sem nenhuma aresta. A GCN passa a aplicar só as camadas lineares a cada imóvel (os laços próprios
+    # continuam), isto é, uma rede neural comum sobre as mesmas variáveis.
+    g = g.clone()
+    g.edge_index = g.edge_index[:, :0]
+    g.edge_attr = g.edge_attr[:0]
+    return g
 
 
 HRN_TAGS = {"amenity": True, "shop": True, "leisure": True, "public_transport": True}   # POIs do OSM (ajustável)
@@ -180,7 +196,7 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
     meta_f = pasta / "meta.json"
     if meta_f.exists():                               # cache: grafos já construídos nesta divisão/repetição
         m = json.loads(meta_f.read_text())
-        faltam = [v for v in variantes if not (pasta / (m["arquivos"].get(v) or "_")).exists()]
+        faltam = [v for v in variantes if not (pasta / (m["arquivos"].get(v) or _arquivo_da_variante(v))).exists()]
         if not faltam and m["n"] == len(sub):
             dataload_f()                              # recalcula só `info` (barato); não toca na malha
             class _CG: pass
@@ -194,7 +210,7 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
     if "hetero" in variantes: construtos.append("hetero")
     if construtos:
         cg.main(graph_const=construtos, exclude_node_group_attrs=atributos_ignorados(cg, CG))
-    arq = {v: (HRN_VARIANTES[v][0] if v != "hetero" else "hetero_travel_length.pt") for v in variantes}
+    arq = {v: _arquivo_da_variante(v) for v in variantes}
     ant = json.loads(meta_f.read_text()) if meta_f.exists() else {"arquivos": {}, "ordens": {}}
     ant["arquivos"].update(arq)
     ant["ordens"].update({json.dumps(list(k)): list(map(int, v)) for k, v in getattr(cg, "ordens", {}).items()})
@@ -341,7 +357,8 @@ class ModeloGrafo:
     # R3, R4 (GNN homogênea, distância euclidiana ou viária, sem/com POIs) e R5 (HeteroRoadNet).
     # Contrato: ajustar_e_prever(dados_hrn, sub, s_sub, cfg, seed) -> pred_val, pred_te em R$/m² (escala original),
     # indexados pelo índice da subamostra `sub`.
-    variantes = ("homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi", "hetero")
+    variantes = ("homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi",
+                 "homo_euclidiano_sem_arestas", "homo_euclidiano_poi_sem_arestas", "hetero")
 
     def __init__(self, variante):
         assert variante in self.variantes
@@ -358,6 +375,8 @@ class ModeloGrafo:
         else:
             arq, chave = HRN_VARIANTES[self.variante]
             tr_g, val_g, test_g = torch.load(dados["pasta"] / arq, weights_only=False)
+            if self.variante.endswith("_sem_arestas"):
+                tr_g, val_g, test_g = sem_arestas(tr_g), sem_arestas(val_g), sem_arestas(test_g)
             pred, params = _treinar_homo(tr_g, val_g, test_g, None, dados["cg"].ordens[chave], s, alvo_esc,
                                          g["trials"], g["epocas_busca"], g["epocas"], g["paciencia"], seed, device)
         pos = sub.index.to_numpy()
@@ -424,10 +443,33 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     return pd.DataFrame(linhas), prev, prev_ref, res_ref
 
 
+def _clusters(sub):
+    # clusters do bootstrap: grupo_coord; sem essa coluna, cada linha é um cluster
+    return pd.Series(sub["grupo_coord"].to_numpy() if "grupo_coord" in sub.columns else np.arange(len(sub)), index=sub.index)
+
+
+def comparar_arestas(prev, sub, cfg, n_boot=2000):
+    # Efeito do grafo: delta = MAPE(com arestas) - MAPE(sem arestas), em pp, na mesma subamostra, mesma partição e mesmas variáveis.
+    # Positivo = as arestas pioram o resultado; negativo = ajudam. IC por bootstrap em cluster (grupo_coord).
+    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub)
+    por_nome = {k[2]: p for k, p in prev.items()}
+    linhas = []
+    for base in ("homo_euclidiano", "homo_euclidiano_poi"):
+        if base not in por_nome or base + "_sem_arestas" not in por_nome:
+            continue
+        pc, ps = por_nome[base], por_nome[base + "_sem_arestas"]
+        idx = pc.index.intersection(ps.index); y = alvo.loc[idx].to_numpy()
+        a_c, a_s = ape(y, pc.loc[idx].to_numpy()), ape(y, ps.loc[idx].to_numpy())
+        r = bootstrap_cluster_pareado(100 * (a_c - a_s), np.zeros(len(idx)), cl.loc[idx].to_numpy(), n=n_boot, seed=cfg["seed"])
+        linhas.append({"variante": base, "delta_MAPE_pp(com arestas - sem arestas)": round(r["delta"], 3),
+                       "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx),
+                       "teste_MAPE_com_arestas": round(100 * float(np.mean(a_c)), 3), "teste_MAPE_sem_arestas": round(100 * float(np.mean(a_s)), 3)})
+    return pd.DataFrame(linhas)
+
+
 def comparar_grafos(prev_grafo, prev_ref, sub, cfg, n_boot=2000):
     # delta = MAPE(GNN) - MAPE(referência tabular) em pp, por cluster (grupo_coord), na mesma subamostra e partição.
-    alvo = sub[cfg["col_alvo"]]
-    cl = pd.Series(sub["grupo_coord"].to_numpy() if "grupo_coord" in sub.columns else np.arange(len(sub)), index=sub.index)   # sem grupo_coord: cada linha é um cluster
+    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub)
     linhas = []
     for kg, pg in prev_grafo.items():
         for kr, pr in prev_ref.items():
@@ -440,8 +482,8 @@ def comparar_grafos(prev_grafo, prev_ref, sub, cfg, n_boot=2000):
 
 
 def salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref, res_ref, cfg):
-    # Guarda, por (divisão, repetição), a referência tabular da mesma subamostra e a diferença GNN - tabular com IC por bootstrap em cluster.
-    # Devolve (referencia, comparacao), as duas já identificadas por divisão e repetição.
+    # Guarda, por (divisão, repetição), a referência tabular da mesma subamostra, a diferença GNN - tabular e o efeito das arestas
+    # (com IC por bootstrap em cluster). Devolve (referencia, comparacao, arestas), já identificadas por divisão e repetição.
     ref = res_ref.assign(divisao=divisao, repeticao=rep_i, n_amostra=len(sub))
     gnn = {l["representacao"]: l for l in linhas}
     mape_ref = {f"{r.representacao} · {r.modelo}": r.teste_MAPE for r in ref.itertuples()}
@@ -450,29 +492,35 @@ def salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref,
     cmp["teste_MAPE_GNN"] = cmp["grafo"].map(lambda v: round(gnn[v]["teste_MAPE"], 3))
     cmp["teste_MAPE_referencia"] = cmp["referencia"].map(lambda k: round(mape_ref[k], 3))
     cmp["val_MAPE_GNN"] = cmp["grafo"].map(lambda v: round(gnn[v]["val_MAPE"], 3))
+    abl = comparar_arestas(prev, sub, cfg, n_boot=cfg.get("n_boot", 2000))
+    if len(abl):
+        abl.insert(0, "divisao", divisao); abl.insert(1, "repeticao", rep_i)
     pasta_ref = Path(pasta) / "referencia_tabular"; pasta_ref.mkdir(parents=True, exist_ok=True)
-    pickle.dump((ref, cmp), open(pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl", "wb"))
-    return ref, cmp
+    pickle.dump((ref, cmp, abl), open(pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl", "wb"))
+    return ref, cmp, abl
 
 
 def carregar_referencias_grafos(cfg):
-    # Lê o que rodar_grafos já gravou (sem calcular nada): (referência tabular, comparação GNN x tabular), todas as repetições.
+    # Lê o que rodar_grafos já gravou (sem calcular nada): (referência tabular, comparação GNN x tabular, efeito das arestas), todas as repetições.
     pasta_ref = Path(cfg.get("pasta_grafos", "grafos_cache")) / "referencia_tabular"
     pares = [pickle.load(open(p, "rb")) for p in sorted(pasta_ref.glob("*.pkl"))] if pasta_ref.exists() else []
-    if not pares:
-        return pd.DataFrame(), pd.DataFrame()
-    return pd.concat([p[0] for p in pares], ignore_index=True), pd.concat([p[1] for p in pares], ignore_index=True)
+    juntar = lambda i: pd.concat([p[i] for p in pares if len(p[i])], ignore_index=True) if any(len(p[i]) for p in pares) else pd.DataFrame()
+    return juntar(0), juntar(1), juntar(2)
 
 
 # 9.5 Executor dos grafos: prioridade, retomada e orçamento de tempo
 def plano_grafos(cfg):
     # Ordem: repetição 0 de todas as divisões, variante barata primeiro (R3 -> R4 -> R5); só então as repetições seguintes.
-    ordem_v = [v for v in ("homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi", "hetero") if v in cfg["grafos_variantes"]]
+    # Cada divisão pode ter as próprias repetições em grafos_repeticoes_por_divisao; as demais usam grafos_repeticoes.
+    ordem_v = [v for v in ("homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi", "homo_euclidiano_sem_arestas",
+                           "homo_euclidiano_poi_sem_arestas", "hetero") if v in cfg["grafos_variantes"]]
+    reps_de = lambda d: (cfg.get("grafos_repeticoes_por_divisao") or {}).get(d, cfg["grafos_repeticoes"])
     plano = []
-    for rep in sorted(cfg["grafos_repeticoes"]):
+    for rep in sorted({r for d in cfg["grafos_divisoes"] for r in reps_de(d)}):
         for v in ordem_v:
             for d in cfg["grafos_divisoes"]:
-                plano.append((d, rep, v))
+                if rep in reps_de(d):
+                    plano.append((d, rep, v))
     return plano
 
 

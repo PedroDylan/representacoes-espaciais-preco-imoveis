@@ -63,9 +63,11 @@ class Cfg:
     usar_drive: bool = True                      # no Colab, monta o Drive e grava resultados e caches lá (sobrevive à sessão)
     retomar_de: str = None                       # pasta ou .zip de uma execução anterior (checkpoint.pkl ou resultados.csv + previsoes_teste.csv)
     rodar_grafos: bool = True                    # seção 9 (GNN): exige GPU; False = só prepara as funções
-    grafos_divisoes: list = field(default_factory=lambda: ["temporal_movel"])
+    grafos_divisoes: list = field(default_factory=lambda: ["temporal_movel", "blocos_h3"])
     grafos_repeticoes: list = field(default_factory=lambda: [0, 1, 2])   # repetições (0 = a primeira janela temporal) para as quais as GNNs são treinadas
-    grafos_variantes: list = field(default_factory=lambda: ["homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi", "hetero"])
+    grafos_repeticoes_por_divisao: dict = field(default_factory=lambda: {"blocos_h3": [0]})   # divisão -> repetições, quando diferem de grafos_repeticoes
+    grafos_variantes: list = field(default_factory=lambda: ["homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi",
+                                                           "homo_euclidiano_sem_arestas", "homo_euclidiano_poi_sem_arestas", "hetero"])
     grafos_orcamento_min: float = None           # para com folga depois deste tempo (minutos); o que terminou fica salvo
     diag_codificacao: bool = False               # experimento diagnóstico da codificação em blocos H3 + sensibilidades
     # revisão metodológica (itens 2 a 9); o padrão não altera o protocolo

@@ -324,7 +324,7 @@ def etapa_grafos(estado):
         display(TAB_GRAFOS.groupby(["divisao", "representacao"])["teste_MAPE"].agg(["mean", "std", "count"]).round(2))
     else:
         print("Nenhum resultado de GNN no cache ainda.")
-    REF_GRAFOS, CMP_GRAFOS = carregar_referencias_grafos(CONFIG)
+    REF_GRAFOS, CMP_GRAFOS, ARESTAS_GRAFOS = carregar_referencias_grafos(CONFIG)
     if len(CMP_GRAFOS):
         print("\nGNN x referência tabular, mesma subamostra e partição (delta = MAPE da GNN - MAPE do LightGBM, em pp):")
         display(CMP_GRAFOS)
@@ -337,10 +337,22 @@ def etapa_grafos(estado):
             + _md(CMP_GRAFOS, index=False) + "\n\n## Média entre repetições\n\n" + _md(resumo, index=False) + "\n", encoding="utf-8")
     else:
         print("Sem comparação GNN x tabular no cache ainda.")
+    if len(ARESTAS_GRAFOS):
+        print("\nEfeito das arestas (mesma subamostra, partição e variáveis; delta = MAPE com arestas - MAPE sem arestas, em pp):")
+        display(ARESTAS_GRAFOS)
+        resumo_a = (ARESTAS_GRAFOS.groupby("variante")["delta_MAPE_pp(com arestas - sem arestas)"]
+                    .agg(delta_medio_pp="mean", dp="std", n_repeticoes="count").round(3).reset_index())
+        (Path(CONFIG["pasta_saidas"]) / "grafos_efeito_das_arestas.md").write_text(
+            "# Efeito das arestas nas GNNs homogêneas\n\n"
+            "Cada linha compara a GNN com o grafo de vizinhança e a mesma rede sem nenhuma aresta (mesmas variáveis, mesma partição, mesma subamostra). "
+            "delta = MAPE com arestas - MAPE sem arestas, em pontos percentuais; positivo = o grafo piora, negativo = o grafo ajuda. "
+            "O IC 95% vem de bootstrap por clusters de coordenada.\n\n"
+            + _md(ARESTAS_GRAFOS, index=False) + "\n\n## Média entre repetições\n\n" + _md(resumo_a, index=False) + "\n", encoding="utf-8")
     estado.RESULTADOS_GRAFOS = RESULTADOS_GRAFOS
     estado.TAB_GRAFOS = TAB_GRAFOS
     estado.REF_GRAFOS = REF_GRAFOS
     estado.CMP_GRAFOS = CMP_GRAFOS
+    estado.ARESTAS_GRAFOS = ARESTAS_GRAFOS
 
 
 def etapa_entrega(estado):
@@ -360,7 +372,8 @@ def etapa_entrega(estado):
         if not TAB_GRAFOS.empty:
             z.writestr("resultados_grafos.csv", TAB_GRAFOS.to_csv(index=False))
         for nome, tab in (("referencia_tabular_mesma_amostra.csv", getattr(estado, "REF_GRAFOS", pd.DataFrame())),
-                          ("grafos_vs_tabular.csv", getattr(estado, "CMP_GRAFOS", pd.DataFrame()))):
+                          ("grafos_vs_tabular.csv", getattr(estado, "CMP_GRAFOS", pd.DataFrame())),
+                          ("grafos_efeito_das_arestas.csv", getattr(estado, "ARESTAS_GRAFOS", pd.DataFrame()))):
             if not tab.empty:
                 z.writestr(nome, tab.to_csv(index=False))
         if (pasta_exec / "previsoes_teste.csv").exists():

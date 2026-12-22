@@ -20,8 +20,8 @@ from .estatistica import (
 )
 from .executor import executar_sem_tocar_duan
 from .grafos import (
-    _treinar_hetero, _treinar_homo, carregar_referencias_grafos, dados_para_hrn, fabrica_dataload, preparar_hrn, reverter_alvo,
-    salvar_referencia_grafos,
+    _treinar_hetero, _treinar_homo, carregar_referencias_grafos, comparar_arestas, dados_para_hrn, fabrica_dataload, plano_grafos,
+    preparar_hrn, reverter_alvo, salvar_referencia_grafos, sem_arestas,
 )
 from .modelos import (
     MODELOS, ModeloGWR, ModeloKNN, ModeloKrigagem, ModeloRidgeEspacial, ModeloTabular, _ridge, _saida,
@@ -325,25 +325,60 @@ def _referencia_das_gnns(verbose=True):
             linhas = [{"representacao": "hetero", "teste_MAPE": mape(y, p_gnn), "val_MAPE": 20.0}]
             res_ref = pd.DataFrame([{"divisao": "pronta", "repeticao": 0, "representacao": "R0_coords", "modelo": "LightGBM",
                                      "teste_MAPE": mape(y, p_ref)}])
-            ref, cmp = salvar_referencia_grafos(pasta, "temporal_movel", rep, sub, linhas, prev, prev_ref, res_ref, cfg)
+            p_sem = pd.Series(y * rng.normal(1, 0.20, 100), index=idx)    # variante sem arestas, melhor que a com arestas
+            prev[("temporal_movel", rep, "homo_euclidiano", "GNN")] = p_gnn
+            prev[("temporal_movel", rep, "homo_euclidiano_sem_arestas", "GNN")] = p_sem
+            linhas += [{"representacao": "homo_euclidiano", "teste_MAPE": mape(y, p_gnn), "val_MAPE": 20.0},
+                       {"representacao": "homo_euclidiano_sem_arestas", "teste_MAPE": mape(y, p_sem), "val_MAPE": 20.0}]
+            ref, cmp, abl = salvar_referencia_grafos(pasta, "temporal_movel", rep, sub, linhas, prev, prev_ref, res_ref, cfg)
+            assert len(abl) == 1 and abl["variante"].iloc[0] == "homo_euclidiano"
+            esp_a = mape(y, p_gnn) - mape(y, p_sem)
+            da = abl["delta_MAPE_pp(com arestas - sem arestas)"].iloc[0]
+            assert abs(da - esp_a) < 0.01 and esp_a > 3, "efeito das arestas = MAPE com arestas - MAPE sem arestas"
+            la, ha = [float(x) for x in abl["ic95"].iloc[0].strip("[]").split(";")]
+            assert la < da < ha
+            assert abl["divisao"].iloc[0] == "temporal_movel" and abl["repeticao"].iloc[0] == rep
             esperado = mape(y, p_gnn) - mape(y, p_ref)
+            assert len(cmp) == 3 and set(cmp["grafo"]) == {"hetero", "homo_euclidiano", "homo_euclidiano_sem_arestas"}
+            cmp = cmp[cmp["grafo"] == "hetero"].reset_index(drop=True)
             d = cmp["delta_MAPE_pp(GNN - tabular)"].iloc[0]
             assert abs(d - esperado) < 0.01 and esperado > 5, "a diferença deve ser a diferença entre os dois MAPE"
             lo, hi = [float(x) for x in cmp["ic95"].iloc[0].strip("[]").split(";")]
             assert lo < d < hi and lo > 0, "o IC deve conter a diferença e, aqui, excluir o zero"
             assert abs(cmp["teste_MAPE_GNN"].iloc[0] - cmp["teste_MAPE_referencia"].iloc[0] - d) < 0.01
             assert (ref["divisao"] == "temporal_movel").all() and (ref["repeticao"] == rep).all() and (ref["n_amostra"] == 400).all()
-        ref_todas, cmp_todas = carregar_referencias_grafos({"pasta_grafos": pasta})
-        assert sorted(cmp_todas["repeticao"]) == [0, 1] and sorted(ref_todas["repeticao"]) == [0, 1]
-        vazio_ref, vazio_cmp = carregar_referencias_grafos({"pasta_grafos": pasta + "/nao_existe"})
-        assert vazio_ref.empty and vazio_cmp.empty
+        ref_todas, cmp_todas, abl_todas = carregar_referencias_grafos({"pasta_grafos": pasta})
+        assert sorted(cmp_todas["repeticao"]) == [0, 0, 0, 1, 1, 1] and sorted(ref_todas["repeticao"]) == [0, 1]
+        assert sorted(abl_todas["repeticao"]) == [0, 1]
+        vazio = carregar_referencias_grafos({"pasta_grafos": pasta + "/nao_existe"})
+        assert len(vazio) == 3 and all(t.empty for t in vazio)
+        pc = pd.Series([1.0, 2.0]); sub0 = pd.DataFrame({"preco": [1.0, 1.0]})
+        assert comparar_arestas({("a", 0, "homo_euclidiano", "GNN"): pc}, sub0, cfg).empty    # sem a versão sem arestas, nada a comparar
     if verbose:
-        print("  ok: referência tabular e diferença GNN - tabular: valores, gravação, releitura e junção das repetições")
+        print("  ok: referência tabular, diferença GNN - tabular e efeito das arestas: valores, gravação, releitura e junção das repetições")
+
+
+def _plano_das_gnns(verbose=True):
+    # Repetições por divisão e variantes sem arestas no plano de execução (não usa torch).
+    cfg = dict(CONFIG, grafos_divisoes=["temporal_movel", "blocos_h3"], grafos_repeticoes=[0, 1, 2],
+               grafos_repeticoes_por_divisao={"blocos_h3": [0]},
+               grafos_variantes=["homo_euclidiano", "homo_euclidiano_sem_arestas", "hetero"])
+    plano = plano_grafos(cfg)
+    esperado = {(d, r, v) for v in cfg["grafos_variantes"] for d, rs in (("temporal_movel", (0, 1, 2)), ("blocos_h3", (0,))) for r in rs}
+    assert set(plano) == esperado and len(plano) == len(esperado) == 12, "blocos_h3 só na repetição 0; temporal_movel nas 3"
+    reps = [r for _, r, _ in plano]
+    assert reps == sorted(reps), "a repetição 0 de todas as divisões vem antes das seguintes"
+    assert [v for d, r, v in plano if r == 0][:2] == ["homo_euclidiano", "homo_euclidiano"], "variante barata primeiro, divisões juntas"
+    sem = plano_grafos(dict(cfg, grafos_repeticoes_por_divisao={}))
+    assert len(sem) == 18, "sem a exceção, todas as divisões usam grafos_repeticoes"
+    if verbose:
+        print("  ok: plano das GNNs: repetições por divisão, ordem e variantes sem arestas")
 
 
 # 9.4 Testes sintéticos do adaptador (sem OSM): dados, escala, ordem, busca e treino
 def testes_grafos(verbose=True):
     _referencia_das_gnns(verbose)
+    _plano_das_gnns(verbose)
     try:
         import torch, rustworkx as rx
         preparar_hrn()
@@ -386,6 +421,20 @@ def testes_grafos(verbose=True):
     assert np.isfinite(reverter_alvo(pred["te"].to_numpy(), info)).all(); ok("GNN homogênea: busca, treino, ordem conferida, reversão")
     _retomada_do_treino_final(lambda: _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 50, 0, "cpu"), 6)
     ok("GNN homogênea: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
+    # ablação sem arestas: mesmos nós e variáveis, nenhuma aresta; cada imóvel depende só das próprias variáveis
+    from model import HomoGNN
+    tr0, va0, te0 = sem_arestas(tr_g), sem_arestas(val_g), sem_arestas(test_g)
+    assert tr0.edge_index.shape == (2, 0) and te0.edge_attr.shape[0] == 0 and tr_g.edge_index.shape[1] > 0, "o original não pode ser alterado"
+    assert torch.equal(tr0.x, tr_g.x) and torch.equal(tr0.y, tr_g.y) and torch.equal(te0.mask, test_g.mask)
+    torch.manual_seed(0); m0 = HomoGNN(8, 0.0, 8, 0.0, 8).eval()
+    with torch.no_grad():
+        todos = m0(te0).reshape(-1)
+        sozinho = torch.stack([m0(type(te0)(x=te0.x[i:i + 1], edge_index=te0.edge_index, edge_attr=te0.edge_attr)).reshape(-1)[0] for i in range(5)])
+        com = m0(test_g).reshape(-1)
+    assert torch.allclose(todos[:5], sozinho, atol=1e-5), "sem arestas, a previsão de um imóvel não pode depender dos outros"
+    assert not torch.allclose(todos, com, atol=1e-5), "com arestas, os vizinhos entram na previsão"
+    pred0, _ = _treinar_homo(tr0, va0, te0, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 5, 0, "cpu")
+    assert set(pred0["te"].index) == set(pred["te"].index) and np.isfinite(pred0["te"].to_numpy()).all(); ok("GNN sem arestas: nenhuma aresta, previsão independente dos vizinhos, treino e ordem conferida")
     # grafo heterogêneo sintético (como ComparisonG.dump_road_subg_dataset)
     na = {"road": ["x", "y", "street_count"], "pois": ["x", "y", "p1"], "target": ["x", "y", "train_price"] + feats}
     rd = {k: len(v) for k, v in na.items()}

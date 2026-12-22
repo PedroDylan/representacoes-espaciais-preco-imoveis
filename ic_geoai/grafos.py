@@ -417,12 +417,17 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     reps = {k: v for k, v in representacoes.items() if k in ("R0_coords", f"R1_h3r{cfg['h3_resolucoes'][-1]}")}
     comb = [(k, "LightGBM") for k in reps]
     res_ref, prev_ref = executar_sem_tocar_duan(sub, cfg_ref, reps, modelos, comb)
+    try:
+        res_ref = salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref, res_ref, cfg)[0]
+    except Exception as e:                                # a comparação é complementar: não derruba uma execução de horas
+        print(f"    referência tabular não salva ({type(e).__name__}: {e})")
     return pd.DataFrame(linhas), prev, prev_ref, res_ref
 
 
 def comparar_grafos(prev_grafo, prev_ref, sub, cfg, n_boot=2000):
     # delta = MAPE(GNN) - MAPE(referência tabular) em pp, por cluster (grupo_coord), na mesma subamostra e partição.
-    alvo, cl = sub[cfg["col_alvo"]], pd.Series(sub["grupo_coord"].to_numpy(), index=sub.index)
+    alvo = sub[cfg["col_alvo"]]
+    cl = pd.Series(sub["grupo_coord"].to_numpy() if "grupo_coord" in sub.columns else np.arange(len(sub)), index=sub.index)   # sem grupo_coord: cada linha é um cluster
     linhas = []
     for kg, pg in prev_grafo.items():
         for kr, pr in prev_ref.items():
@@ -432,6 +437,31 @@ def comparar_grafos(prev_grafo, prev_ref, sub, cfg, n_boot=2000):
             linhas.append({"grafo": kg[2], "referencia": f"{kr[2]} · {kr[3]}", "delta_MAPE_pp(GNN - tabular)": round(r["delta"], 3),
                            "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx)})
     return pd.DataFrame(linhas)
+
+
+def salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref, res_ref, cfg):
+    # Guarda, por (divisão, repetição), a referência tabular da mesma subamostra e a diferença GNN - tabular com IC por bootstrap em cluster.
+    # Devolve (referencia, comparacao), as duas já identificadas por divisão e repetição.
+    ref = res_ref.assign(divisao=divisao, repeticao=rep_i, n_amostra=len(sub))
+    gnn = {l["representacao"]: l for l in linhas}
+    mape_ref = {f"{r.representacao} · {r.modelo}": r.teste_MAPE for r in ref.itertuples()}
+    cmp = comparar_grafos(prev, prev_ref, sub, cfg, n_boot=cfg.get("n_boot", 2000))
+    cmp.insert(0, "divisao", divisao); cmp.insert(1, "repeticao", rep_i)
+    cmp["teste_MAPE_GNN"] = cmp["grafo"].map(lambda v: round(gnn[v]["teste_MAPE"], 3))
+    cmp["teste_MAPE_referencia"] = cmp["referencia"].map(lambda k: round(mape_ref[k], 3))
+    cmp["val_MAPE_GNN"] = cmp["grafo"].map(lambda v: round(gnn[v]["val_MAPE"], 3))
+    pasta_ref = Path(pasta) / "referencia_tabular"; pasta_ref.mkdir(parents=True, exist_ok=True)
+    pickle.dump((ref, cmp), open(pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl", "wb"))
+    return ref, cmp
+
+
+def carregar_referencias_grafos(cfg):
+    # Lê o que rodar_grafos já gravou (sem calcular nada): (referência tabular, comparação GNN x tabular), todas as repetições.
+    pasta_ref = Path(cfg.get("pasta_grafos", "grafos_cache")) / "referencia_tabular"
+    pares = [pickle.load(open(p, "rb")) for p in sorted(pasta_ref.glob("*.pkl"))] if pasta_ref.exists() else []
+    if not pares:
+        return pd.DataFrame(), pd.DataFrame()
+    return pd.concat([p[0] for p in pares], ignore_index=True), pd.concat([p[1] for p in pares], ignore_index=True)
 
 
 # 9.5 Executor dos grafos: prioridade, retomada e orçamento de tempo

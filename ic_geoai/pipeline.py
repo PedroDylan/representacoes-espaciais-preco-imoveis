@@ -9,7 +9,7 @@ import pandas as pd
 
 from .ambiente import display, instalar_dependencias_grafos
 from .analises import (
-    auditoria_efeito, comparar_pares, erro_por_segmento, exp_blocos_codificacao, grafico_mape, mapa_erro_h3,
+    _md, auditoria_efeito, comparar_pares, erro_por_segmento, exp_blocos_codificacao, grafico_mape, mapa_erro_h3,
     memo_disco, moran_residuos, resumir, verificar_pareamento, verificar_sanidade,
 )
 from .complementares import (
@@ -27,7 +27,7 @@ from .estatistica import (
     calibracao_decis, comparar_pares_v5, iaao, moran_variantes, quintis_previstos, tabela_q1,
 )
 from .executor import corrigir_checkpoint_pois, executar_experimento, montar_combinacoes, retomar_execucao
-from .grafos import carregar_resultados_grafos, executar_grafos
+from .grafos import carregar_referencias_grafos, carregar_resultados_grafos, executar_grafos
 from .modelos import MODELOS, registrar_modelos
 from .representacoes import montar_representacoes
 from .saidas import gerar_saidas, salvar_execucao
@@ -44,7 +44,7 @@ def etapa_preparar(sobrescritas=None):
     cidade = CONFIG["cidade"]
     CONFIG.update(PERFIS[cidade])
     if CONFIG["modo"] == "fumaca":                   # teste rápido de todo o fluxo: 5.000 linhas, 1 repetição, 1 modelo
-        CONFIG.update(amostra=5000, n_repeticoes=1, n_iter_busca=3, n_boot=200)
+        CONFIG.update(amostra=5000, n_repeticoes=1, n_iter_busca=3, n_boot=200, grafos_repeticoes=[0])
         MODELOS_ATIVOS = ["Ridge"]
     else:
         MODELOS_ATIVOS = ["Ridge", "RandomForest", "LightGBM", "XGBoost"]
@@ -324,8 +324,23 @@ def etapa_grafos(estado):
         display(TAB_GRAFOS.groupby(["divisao", "representacao"])["teste_MAPE"].agg(["mean", "std", "count"]).round(2))
     else:
         print("Nenhum resultado de GNN no cache ainda.")
+    REF_GRAFOS, CMP_GRAFOS = carregar_referencias_grafos(CONFIG)
+    if len(CMP_GRAFOS):
+        print("\nGNN x referência tabular, mesma subamostra e partição (delta = MAPE da GNN - MAPE do LightGBM, em pp):")
+        display(CMP_GRAFOS)
+        resumo = (CMP_GRAFOS.groupby(["grafo", "referencia"])["delta_MAPE_pp(GNN - tabular)"]
+                  .agg(delta_medio_pp="mean", dp="std", n_repeticoes="count").round(3).reset_index())
+        (Path(CONFIG["pasta_saidas"]) / "grafos_vs_tabular.md").write_text(
+            "# GNN x referência tabular (mesma subamostra e mesma partição)\n\n"
+            "delta = MAPE de teste da GNN - MAPE de teste do LightGBM, em pontos percentuais; positivo = a GNN erra mais. "
+            "O IC 95% vem de bootstrap por clusters de coordenada (grupo_coord) sobre as linhas de teste da subamostra.\n\n"
+            + _md(CMP_GRAFOS, index=False) + "\n\n## Média entre repetições\n\n" + _md(resumo, index=False) + "\n", encoding="utf-8")
+    else:
+        print("Sem comparação GNN x tabular no cache ainda.")
     estado.RESULTADOS_GRAFOS = RESULTADOS_GRAFOS
     estado.TAB_GRAFOS = TAB_GRAFOS
+    estado.REF_GRAFOS = REF_GRAFOS
+    estado.CMP_GRAFOS = CMP_GRAFOS
 
 
 def etapa_entrega(estado):
@@ -344,6 +359,10 @@ def etapa_entrega(estado):
             z.write(f, f"resultados_grafos/{f.name}")
         if not TAB_GRAFOS.empty:
             z.writestr("resultados_grafos.csv", TAB_GRAFOS.to_csv(index=False))
+        for nome, tab in (("referencia_tabular_mesma_amostra.csv", getattr(estado, "REF_GRAFOS", pd.DataFrame())),
+                          ("grafos_vs_tabular.csv", getattr(estado, "CMP_GRAFOS", pd.DataFrame()))):
+            if not tab.empty:
+                z.writestr(nome, tab.to_csv(index=False))
         if (pasta_exec / "previsoes_teste.csv").exists():
             z.write(pasta_exec / "previsoes_teste.csv", f"{pasta_exec.name}/previsoes_teste.csv")
         marca = Path(CONFIG["pasta_saida"]) / "pois_origem.txt"

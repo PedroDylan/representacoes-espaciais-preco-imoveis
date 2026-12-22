@@ -1,5 +1,6 @@
 """Testes sintéticos do notebook (seções 8.1, 8.10 e 9.4). Para rodar: python -m ic_geoai.testes"""
 
+import tempfile
 from pathlib import Path
 
 import h3
@@ -19,7 +20,8 @@ from .estatistica import (
 )
 from .executor import executar_sem_tocar_duan
 from .grafos import (
-    _treinar_hetero, _treinar_homo, dados_para_hrn, fabrica_dataload, preparar_hrn, reverter_alvo,
+    _treinar_hetero, _treinar_homo, carregar_referencias_grafos, dados_para_hrn, fabrica_dataload, preparar_hrn, reverter_alvo,
+    salvar_referencia_grafos,
 )
 from .modelos import (
     MODELOS, ModeloGWR, ModeloKNN, ModeloKrigagem, ModeloRidgeEspacial, ModeloTabular, _ridge, _saida,
@@ -304,8 +306,44 @@ def _retomada_do_treino_final(treinar, chamada_que_cai):
     assert p_ref["epocas_treinadas"] == p_ret["epocas_treinadas"]
 
 
+def _referencia_das_gnns(verbose=True):
+    # Referência tabular e diferença GNN - tabular: valor conhecido, gravação, releitura e junção das repetições (não usa torch).
+    rng = np.random.default_rng(3)
+    cfg = dict(CONFIG, seed=1, n_boot=300)
+    mape = lambda y, p: float(np.mean(np.abs(y - p.to_numpy()) / y) * 100)
+    with tempfile.TemporaryDirectory() as pasta:
+        for rep, com_cluster in ((0, True), (1, False)):                # a repetição 1 não tem grupo_coord
+            n = 400
+            sub = pd.DataFrame({"preco": rng.uniform(1000, 5000, n)}, index=np.arange(1000, 1000 + n))
+            if com_cluster:
+                sub["grupo_coord"] = rng.integers(0, 80, n)
+            idx = sub.index[-100:]; y = sub.loc[idx, "preco"].to_numpy()
+            p_gnn = pd.Series(y * rng.normal(1, 0.30, 100), index=idx)    # a GNN erra mais que a referência
+            p_ref = pd.Series(y * rng.normal(1, 0.15, 100), index=idx)
+            prev = {("temporal_movel", rep, "hetero", "GNN"): p_gnn}
+            prev_ref = {("pronta", 0, "R0_coords", "LightGBM"): p_ref}
+            linhas = [{"representacao": "hetero", "teste_MAPE": mape(y, p_gnn), "val_MAPE": 20.0}]
+            res_ref = pd.DataFrame([{"divisao": "pronta", "repeticao": 0, "representacao": "R0_coords", "modelo": "LightGBM",
+                                     "teste_MAPE": mape(y, p_ref)}])
+            ref, cmp = salvar_referencia_grafos(pasta, "temporal_movel", rep, sub, linhas, prev, prev_ref, res_ref, cfg)
+            esperado = mape(y, p_gnn) - mape(y, p_ref)
+            d = cmp["delta_MAPE_pp(GNN - tabular)"].iloc[0]
+            assert abs(d - esperado) < 0.01 and esperado > 5, "a diferença deve ser a diferença entre os dois MAPE"
+            lo, hi = [float(x) for x in cmp["ic95"].iloc[0].strip("[]").split(";")]
+            assert lo < d < hi and lo > 0, "o IC deve conter a diferença e, aqui, excluir o zero"
+            assert abs(cmp["teste_MAPE_GNN"].iloc[0] - cmp["teste_MAPE_referencia"].iloc[0] - d) < 0.01
+            assert (ref["divisao"] == "temporal_movel").all() and (ref["repeticao"] == rep).all() and (ref["n_amostra"] == 400).all()
+        ref_todas, cmp_todas = carregar_referencias_grafos({"pasta_grafos": pasta})
+        assert sorted(cmp_todas["repeticao"]) == [0, 1] and sorted(ref_todas["repeticao"]) == [0, 1]
+        vazio_ref, vazio_cmp = carregar_referencias_grafos({"pasta_grafos": pasta + "/nao_existe"})
+        assert vazio_ref.empty and vazio_cmp.empty
+    if verbose:
+        print("  ok: referência tabular e diferença GNN - tabular: valores, gravação, releitura e junção das repetições")
+
+
 # 9.4 Testes sintéticos do adaptador (sem OSM): dados, escala, ordem, busca e treino
 def testes_grafos(verbose=True):
+    _referencia_das_gnns(verbose)
     try:
         import torch, rustworkx as rx
         preparar_hrn()

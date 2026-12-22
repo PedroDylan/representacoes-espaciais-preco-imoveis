@@ -18,3 +18,7 @@ HeteroRoadNet/
 resultados_fumaca/
 saidas_fumaca/
 grafos_cache_fumaca/
+
+# referência da execução v4 (lida por saidas.py para a tabela v4 x nova)
+!resultados_v4/
+!resultados_v4/resultados.csv

@@ -462,6 +462,7 @@ def testes_grafos(verbose=True):
     ok("HeteroRoadNet: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
     _leitura_do_graph_json(na, esc, xy, d, feats, rng, ok)
     _construcao_em_disco_local(sub, s_sub, cfg, ok)
+    _espelho_no_drive(ok)
     print("testes_grafos: todos passaram")
 
 
@@ -566,6 +567,77 @@ def _construcao_em_disco_local(sub, s_sub, cfg, ok):
     finally:
         (_grafos._classe_comparison, _grafos.atributos_ignorados, _grafos.time.sleep, _grafos.shutil.copyfile) = guardados
     ok("construir_hrn: grafos no disco local, só os .pt vão ao cache, leitura do cache e cópia com conferência de tamanho")
+
+
+def _espelho_no_drive(ok):
+    # Optuna e checkpoints trabalham no disco local e são espelhados no Drive; sessão nova retoma só do Drive; falha do Drive não derruba o treino.
+    import optuna
+    import torch
+    from .grafos import ESTUDO_OPTUNA
+    g = _grafos
+    guardado, dormir, copiar, copyfile = dict(ESTUDO_OPTUNA), g.time.sleep, g._copiar_para, g.shutil.copyfile
+    g.time.sleep = lambda s: None
+    try:
+        with tempfile.TemporaryDirectory() as raiz:
+            raiz = Path(raiz); drive = raiz / "drive"; drive.mkdir()
+            chamadas = []
+
+            def objetivo(t):
+                chamadas.append(t.number)
+                return (t.suggest_float("x", -3, 3) - 1) ** 2
+
+            def sessao(local, nome):
+                g._restaurar_optuna(drive, local)
+                ESTUDO_OPTUNA.update(storage=f"sqlite:///{local / 'optuna.db'}", pasta=local, drive=drive, nome=nome)
+
+            sessao(raiz / "local1", "estudo")
+            p1 = g._otimizar(objetivo, 4, 0)
+            assert len(chamadas) == 4 and (drive / "optuna.db").exists() and not (drive / "optuna.db-journal").exists()
+            assert not (raiz / "local1" / "optuna.instantaneo.db").exists() or (raiz / "local1" / "optuna.db").exists()
+            chamadas.clear(); sessao(raiz / "local2", "estudo")                    # disco local novo: só o Drive tem o estudo
+            assert g._otimizar(objetivo, 4, 0) == p1 and chamadas == []
+            g._otimizar(objetivo, 6, 0)
+            assert len(chamadas) == 2
+            no_drive = optuna.load_study(study_name="estudo", storage=f"sqlite:///{drive / 'optuna.db'}")
+            assert len(no_drive.trials) == 6, "o Drive recebe uma cópia depois de cada trial"
+            # o Drive cai no meio do estudo: avisa e o estudo termina com a cópia local
+            chamadas.clear()
+            g._copiar_para = lambda *a, **k: (_ for _ in ()).throw(OSError(107, "Transport endpoint is not connected"))
+            ESTUDO_OPTUNA["nome"] = "com_drive_fora"
+            g._otimizar(objetivo, 3, 0)
+            assert len(chamadas) == 3
+            g._copiar_para = copiar
+            # banco estragado no Drive: não é usado, fica de lado, e o estudo recomeça vazio
+            drive2 = raiz / "drive2"; drive2.mkdir()
+            (drive2 / "optuna.db").write_bytes(b"isto nao e um banco sqlite " * 50)
+            g._restaurar_optuna(drive2, raiz / "local3")
+            assert not (raiz / "local3" / "optuna.db").exists() and not (drive2 / "optuna.db").exists()
+            assert len(list(drive2.glob("optuna.db.estragado-*"))) == 1
+            # checkpoint: salvo no local, copiado ao Drive e trazido de volta numa sessão nova
+            m = torch.nn.Linear(2, 1); o = torch.optim.SGD(m.parameters(), lr=0.1)
+            ESTUDO_OPTUNA.update(pasta=raiz / "local1", drive=drive, nome="variante", storage="x")
+            arq = g._arq_ckpt()
+            g._salvar_ckpt(arq, 50, m, o, 1.0, m.state_dict(), 0, {"a": 1})
+            assert (drive / "ckpt_treino" / "variante.pt").exists()
+            arq.unlink()
+            g._trazer_do_drive("ckpt_treino/variante.pt", arq)
+            m2 = torch.nn.Linear(2, 1); o2 = torch.optim.SGD(m2.parameters(), lr=0.1)
+            assert g._retomar_ckpt(arq, m2, o2, {"a": 1})[0] == 50
+            # pickle: primeira cópia falha, a segunda passa; nada truncado no destino
+            falhas = {"n": 1}
+
+            def instavel(o_, d_):
+                if falhas["n"]:
+                    falhas["n"] -= 1; raise OSError(107, "Transport endpoint is not connected")
+                return copyfile(o_, d_)
+            g.shutil.copyfile = instavel
+            g._gravar_pickle({"a": [1, 2, 3]}, drive / "res" / "x.pkl")
+            import pickle
+            assert pickle.load(open(drive / "res" / "x.pkl", "rb")) == {"a": [1, 2, 3]} and not list((drive / "res").glob("*.tmp"))
+    finally:
+        g.time.sleep, g._copiar_para, g.shutil.copyfile = dormir, copiar, copyfile
+        ESTUDO_OPTUNA.clear(); ESTUDO_OPTUNA.update(guardado)
+    ok("Optuna e checkpoints: trabalho local, espelho no Drive depois de cada trial, retomada em sessão nova, Drive fora do ar e banco estragado")
 
 
 if __name__ == "__main__":

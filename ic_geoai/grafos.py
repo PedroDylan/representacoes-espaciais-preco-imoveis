@@ -66,7 +66,7 @@ def _get_pois_df_robusto(tag, centroid, dist, to_csr):
         print(f"    POIs do OSM: {len(df)} feições; índice={list(df.index.names)}; colunas={list(df.columns)[:10]}")
         if len(df) == 0:
             raise RuntimeError("O OSM devolveu 0 POIs para estas tags e este raio. Confira HRN_TAGS e a conexão.")
-        pickle.dump(df, open(arq, "wb"))
+        _gravar_pickle(df, arq)
     df = df.reset_index()
     ren = {}
     for a, b in (("element", "element_type"), ("level_0", "element_type"), ("id", "osmid"), ("level_1", "osmid")):
@@ -236,6 +236,7 @@ def _copiar_para(origem, destino, tentativas=3):
     tmp = destino.with_name(destino.name + ".tmp")
     for t in range(tentativas):
         try:
+            destino.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(origem, tmp)
             if tmp.stat().st_size != origem.stat().st_size:
                 raise OSError(f"tamanho diferente depois da cópia ({tmp.stat().st_size} != {origem.stat().st_size})")
@@ -246,6 +247,16 @@ def _copiar_para(origem, destino, tentativas=3):
                 raise
             print(f"    cópia de {destino.name} falhou ({e}); nova tentativa em 30 s")
             time.sleep(30)
+
+
+def _gravar_pickle(obj, destino):
+    # Grava no disco local e leva ao destino (Drive) pela cópia conferida, com novas tentativas: escrever aos poucos no Drive derrubou a execução antes.
+    import pickle
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t) / Path(destino).name
+        with open(tmp, "wb") as f:
+            pickle.dump(obj, f)
+        _copiar_para(tmp, destino)
 
 
 def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
@@ -275,17 +286,99 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
         cg.main(graph_const=construtos, exclude_node_group_attrs=atributos_ignorados(cg, CG))
     for f in sorted(local.glob("*.pt")):
         _copiar_para(f, pasta / f.name)
-    shutil.rmtree(local, ignore_errors=True)
     arq = {v: _arquivo_da_variante(v) for v in variantes}
     ant = json.loads(meta_f.read_text()) if meta_f.exists() else {"arquivos": {}, "ordens": {}}
     ant["arquivos"].update(arq)
     ant["ordens"].update({json.dumps(list(k)): list(map(int, v)) for k, v in getattr(cg, "ordens", {}).items()})
-    meta_f.write_text(json.dumps({"n": len(sub), "arquivos": ant["arquivos"], "ordens": ant["ordens"]}))
+    (local / "meta.json").write_text(json.dumps({"n": len(sub), "arquivos": ant["arquivos"], "ordens": ant["ordens"]}))
+    _copiar_para(local / "meta.json", meta_f)            # por último: é o que marca o cache como completo
+    shutil.rmtree(local, ignore_errors=True)
     return {"cg": cg, "info": info, "pasta": pasta, "alvo_escalado": info["alvo_escalado"], "s": s_sub.to_numpy()}
 
 
-ESTUDO_OPTUNA = {"storage": None, "nome": None, "pasta": None}     # definido por rodar_grafos: SQLite e checkpoints no cache (retoma no trial e na época)
+ESTUDO_OPTUNA = {"storage": None, "nome": None, "pasta": None, "drive": None}
+# definido por rodar_grafos: "pasta" é o disco local (SQLite do Optuna e checkpoints; o SQLite direto no Drive deu 'disk I/O error' depois de horas);
+# "drive" é a pasta de cache, que recebe uma cópia depois de cada trial e de cada checkpoint, e de onde se retoma numa sessão nova.
 EPOCAS_POR_CHECKPOINT = 50
+
+
+def _espelhar(arq, rel):
+    # Cópia no Drive, sem derrubar a execução: se falhar, avisa e segue só com a cópia local.
+    d = ESTUDO_OPTUNA.get("drive")
+    if not d:
+        return True
+    try:
+        _copiar_para(arq, Path(d) / rel, tentativas=2)
+        return True
+    except OSError as e:
+        print(f"    aviso: a cópia de {rel} para o Drive falhou ({e}); segue com a cópia local")
+        return False
+
+
+def _espelhar_optuna(*_):
+    # Instantâneo consistente do SQLite local (API de backup) enviado ao Drive. Serve de callback do Optuna: roda depois de cada trial.
+    import contextlib
+    import sqlite3
+    if not ESTUDO_OPTUNA.get("drive"):
+        return
+    local = Path(ESTUDO_OPTUNA["pasta"]) / "optuna.db"
+    snap = local.with_name("optuna.instantaneo.db")
+    snap.unlink(missing_ok=True)
+    try:
+        with contextlib.closing(sqlite3.connect(local)) as a, contextlib.closing(sqlite3.connect(snap)) as b:
+            a.backup(b)
+    except sqlite3.Error as e:
+        print(f"    aviso: instantâneo do banco do Optuna falhou ({e})")
+        return
+    if _espelhar(snap, "optuna.db"):
+        try:                                              # um journal antigo no Drive não pertence a esta versão do banco
+            (Path(ESTUDO_OPTUNA["drive"]) / "optuna.db-journal").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _restaurar_optuna(drive, local):
+    # Começo de uma sessão nova: traz o banco do Drive para o disco local e confere a integridade. Sem cópia, ou estragada, começa vazio.
+    import contextlib
+    import sqlite3
+    drive, local = Path(drive), Path(local)
+    local.mkdir(parents=True, exist_ok=True)
+    if (local / "optuna.db").exists():                    # mesma sessão: a cópia local é a mais recente
+        return
+    if not (drive / "optuna.db").exists():
+        return
+    motivo = None
+    try:
+        for nome in ("optuna.db", "optuna.db-journal"):  # o journal vai junto: o SQLite o usa para desfazer uma gravação cortada
+            if (drive / nome).exists():
+                _copiar_para(drive / nome, local / nome)
+        with contextlib.closing(sqlite3.connect(local / "optuna.db")) as con:
+            resultado = con.execute("PRAGMA integrity_check").fetchone()[0]
+        if resultado != "ok":
+            motivo = resultado
+    except Exception as e:
+        motivo = f"{type(e).__name__}: {e}"
+    if motivo is None:
+        print("    banco do Optuna trazido do Drive")
+        return
+    print(f"    aviso: o banco do Optuna no Drive está estragado ({motivo}); os trials da variante em andamento recomeçam")
+    for nome in ("optuna.db", "optuna.db-journal"):
+        (local / nome).unlink(missing_ok=True)
+    try:
+        (drive / "optuna.db").rename(drive / f"optuna.db.estragado-{int(time.time())}")
+        (drive / "optuna.db-journal").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _trazer_do_drive(rel, destino):
+    d = ESTUDO_OPTUNA.get("drive")
+    if not d or Path(destino).exists() or not (Path(d) / rel).exists():
+        return
+    try:
+        _copiar_para(Path(d) / rel, destino, tentativas=2)
+    except OSError as e:
+        print(f"    aviso: não consegui trazer {rel} do Drive ({e}); o treino final recomeça do zero")
 
 
 def _otimizar(objetivo, trials, seed):
@@ -294,11 +387,12 @@ def _otimizar(objetivo, trials, seed):
     kw = dict(storage=ESTUDO_OPTUNA["storage"], study_name=ESTUDO_OPTUNA["nome"], load_if_exists=True) if ESTUDO_OPTUNA["storage"] else {}
     estudo = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=seed),
                                  pruner=optuna.pruners.MedianPruner(), **kw)
+    _espelhar_optuna()                                    # o estudo recém-criado também vai ao Drive
     feitos = len([t for t in estudo.trials if t.state.name in ("COMPLETE", "PRUNED")])
     if feitos:
         print(f"    optuna: {feitos} trials já feitos; faltam {max(0, trials - feitos)}")
     if feitos < trials:
-        estudo.optimize(objetivo, n_trials=trials - feitos)
+        estudo.optimize(objetivo, n_trials=trials - feitos, callbacks=[_espelhar_optuna])
     return estudo.best_trial.params
 
 
@@ -316,6 +410,7 @@ def _salvar_ckpt(arq, ep, modelo, otim, melhor, estado, sem, params):
                 "modelo": modelo.state_dict(), "otim": otim.state_dict(), "rng": torch.get_rng_state(),
                 "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}, tmp)
     tmp.replace(arq)
+    _espelhar(arq, f"ckpt_treino/{arq.name}")
 
 
 def _retomar_ckpt(arq, modelo, otim, params):
@@ -480,11 +575,15 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     tempo_grafos = round(time.time() - t_g, 1)
     if pend:
         print(f"    grafos prontos em {tempo_grafos:.0f} s")
-    ESTUDO_OPTUNA["storage"] = f"sqlite:///{Path(pasta).resolve() / 'optuna.db'}"
-    ESTUDO_OPTUNA["pasta"] = Path(pasta).resolve()
+    local_opt = Path(tempfile.gettempdir()) / "grafos_local"
+    _restaurar_optuna(Path(pasta).resolve(), local_opt)
+    ESTUDO_OPTUNA["storage"] = f"sqlite:///{local_opt / 'optuna.db'}"
+    ESTUDO_OPTUNA["pasta"] = local_opt
+    ESTUDO_OPTUNA["drive"] = Path(pasta).resolve()
     for v in pend:
         t0 = time.time()
         ESTUDO_OPTUNA["nome"] = f"{divisao}_{rep_i}_{len(sub)}_{v}"
+        _trazer_do_drive(f"ckpt_treino/{ESTUDO_OPTUNA['nome']}.pt", _arq_ckpt())
         r = ModeloGrafo(v).ajustar_e_prever(dados, sub, s_sub, cfg, seed)
         pv, pt = r["pred_val"].loc[y_va.index], r["pred_te"].loc[y_te.index]
         prev[(divisao, rep_i, v, "GNN")] = pt
@@ -492,10 +591,14 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
         linhas.append({"divisao": divisao, "repeticao": rep_i, "representacao": v, "modelo": "GNN", "n_amostra": len(sub),
                        "melhores_params": json.dumps(r["params"], default=str), "tempo_s": round(time.time() - t0, 1), "tempo_grafos_s": tempo_grafos,
                        **{"teste_" + k: x for k, x in m_te.items()}, **{"val_" + k: x for k, x in m_va.items()}})
-        pickle.dump((linhas[-1], pt), open(arq_v(v), "wb"))      # salva já, variante a variante
+        _gravar_pickle((linhas[-1], pt), arq_v(v))              # salva já, variante a variante
         print(f"    {v}: MAPE de teste {m_te['MAPE']:.2f} | validação {m_va['MAPE']:.2f} | {linhas[-1]['tempo_s']:.0f} s")
         if _arq_ckpt() is not None:
             _arq_ckpt().unlink(missing_ok=True)
+            try:
+                (Path(ESTUDO_OPTUNA["drive"]) / "ckpt_treino" / _arq_ckpt().name).unlink(missing_ok=True)
+            except OSError:
+                pass
     # referência tabular na mesma subamostra e partição
     DIVISAO_PRONTA[seed] = s_sub
     cfg_ref = dict(cfg, divisoes=["pronta"], n_repeticoes=1, seed=seed, checkpoint=False)
@@ -562,7 +665,7 @@ def salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref,
     if len(abl):
         abl.insert(0, "divisao", divisao); abl.insert(1, "repeticao", rep_i)
     pasta_ref = Path(pasta) / "referencia_tabular"; pasta_ref.mkdir(parents=True, exist_ok=True)
-    pickle.dump((ref, cmp, abl), open(pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl", "wb"))
+    _gravar_pickle((ref, cmp, abl), pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl")
     return ref, cmp, abl
 
 

@@ -1,5 +1,7 @@
 """Testes sintéticos do notebook (seções 8.1, 8.10 e 9.4). Para rodar: python -m ic_geoai.testes"""
 
+import gzip
+import json
 import tempfile
 from pathlib import Path
 
@@ -19,8 +21,9 @@ from .estatistica import (
     bootstrap_cluster_pareado, bootstrap_pareado, decidir, iaao, metricas, moran_i_pesos, quintis_previstos,
 )
 from .executor import executar_sem_tocar_duan
+from . import grafos as _grafos
 from .grafos import (
-    _treinar_hetero, _treinar_homo, carregar_referencias_grafos, comparar_arestas, dados_para_hrn, fabrica_dataload, plano_grafos,
+    _classe_comparison, _copiar_para, _treinar_hetero, _treinar_homo, carregar_referencias_grafos, comparar_arestas, dados_para_hrn, fabrica_dataload, plano_grafos,
     preparar_hrn, reverter_alvo, salvar_referencia_grafos, sem_arestas,
 )
 from .modelos import (
@@ -457,7 +460,112 @@ def testes_grafos(verbose=True):
     assert len(pred["te"]) == int((s_sub == 2).sum()); ok("HeteroRoadNet: busca, treino, ordem das previsões conferida (shuffle=False)")
     _retomada_do_treino_final(lambda: _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 50, 16, 0, "cpu"), 4)
     ok("HeteroRoadNet: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
+    _leitura_do_graph_json(na, esc, xy, d, feats, rng, ok)
+    _construcao_em_disco_local(sub, s_sub, cfg, ok)
     print("testes_grafos: todos passaram")
+
+
+def _leitura_do_graph_json(na, esc, xy, d, feats, rng, ok):
+    # dump_road_subg_dataset: o original só olha a primeira linha do graph.json.gz; a subclasse acha cada tipo de nó em qualquer linha.
+    import rustworkx as rx
+    from comparisongraph import ComparisonG
+    ignorar = ["split_type", "regression_target", "nid", "osmid_original", "street_count_x", "node_label", "x", "y", "train_price"]
+    padrao = ["split_type", "regression_target", "nid", "osmid_original", "street_count", "node_label", "__networkx_node__",
+              "geometry", "osmid", "lon", "lat", "highway", "x", "y", "ref", "train_price"]
+    st = lambda dct: {k: str(v) for k, v in dct.items()}
+    def linha(r, com_rua=True):
+        g = rx.PyGraph(); rds = []
+        if com_rua:
+            for _ in range(5):
+                q = xy[rng.integers(0, len(xy))]; rds.append(g.add_node({"x": float(q[0]), "y": float(q[1]), "street_count": 3, "node_label": "road"}))
+            for a, b in zip(rds[:-1], rds[1:]): g.add_edge(a, b, {"length": float(rng.uniform(5, 400)), "travel_time": 1.0, "edge_label": "road"})
+        for _ in range(2):
+            q = g.add_node({"x": float(xy[r][0]) + 5, "y": float(xy[r][1]) + 5, "p1": 1.0, "node_label": "pois"})
+            if com_rua: g.add_edge(q, rds[0], {"length": 20.0, "travel_time": 1.0, "edge_label": "pois"})
+        row = {"x": float(xy[r][0]), "y": float(xy[r][1]), "train_price": float(d.loc[r, "train_price"]), **{k: float(d.loc[r, k]) for k in feats}}
+        t = g.add_node({**row, "node_label": "target"})
+        if com_rua: g.add_edge(t, rds[1], {"length": 30.0, "travel_time": 1.0, "edge_label": "target"})
+        g.attrs = {"y": float(d.loc[r, "regression_target"]), "split_type": float(d.loc[r, "split_type"]), "radius": 1000.0, "target_feats": str(row)}
+        return json.dumps(rx.node_link_json(g, node_attrs=st, edge_attrs=st, graph_attrs=st))
+    def arquivo(pasta, linhas):
+        with gzip.open(Path(pasta) / "graph.json.gz", "wt", encoding="utf-8") as f:
+            for l in linhas:
+                f.write(l + "\n")
+    CG = _classe_comparison()
+    with tempfile.TemporaryDirectory() as pasta:
+        cg = object.__new__(CG); cg.ordens = {}; cg.save_p = pasta; cg.scalers = esc
+        rs = list(range(len(d)))[:12]
+        arquivo(pasta, [linha(rs[0], com_rua=False)] + [linha(r) for r in rs[1:]])        # primeira linha sem nenhum nó de rua
+        try:
+            ComparisonG.dump_road_subg_dataset(cg, padrao, ["length"])
+            raise AssertionError("o método original deveria quebrar com a primeira linha sem 'road'")
+        except KeyError as e:
+            assert "road" in str(e)
+        cg.dump_road_subg_dataset(padrao, ["length"])
+        import torch
+        ds = torch.load(Path(pasta) / "hetero_travel_length.pt", weights_only=False)
+        todos = [g for v in ds.values() for g in v]
+        assert len(todos) == len(rs)
+        # largura por tipo: x, y + o que não está na lista de ignorados (street_count é ignorado na lista real, então a rua fica com 2)
+        assert {g["road"].x.shape[1] for g in todos} == {2} and {g["pois"].x.shape[1] for g in todos} == {len(na["pois"])}
+        assert {g["target"].x.shape[1] for g in todos} == {len(na["target"])}
+        sem_rua = [g for g in todos if g["road"].x.abs().sum() == 0]
+        assert len(sem_rua) == 1, "a linha sem rua entra no conjunto, com zeros no lugar dos nós de rua"
+        arquivo(pasta, [linha(r, com_rua=False) for r in rs[:3]])                          # nenhuma linha com rua
+        try:
+            cg.dump_road_subg_dataset(padrao, ["length"])
+            raise AssertionError("sem nenhum nó de rua o erro deve ser explícito")
+        except RuntimeError as e:
+            assert "road" in str(e)
+    ok("dump_road_subg_dataset: primeira linha sem nós de rua não quebra mais (o original quebra) e erro explícito quando faltam em todas")
+
+
+def _construcao_em_disco_local(sub, s_sub, cfg, ok):
+    # construir_hrn grava no disco local e leva só os .pt para a pasta de cache; cópia confere o tamanho e tenta de novo.
+    import torch
+    guardados = (_grafos._classe_comparison, _grafos.atributos_ignorados, _grafos.time.sleep, _grafos.shutil.copyfile)
+    chamadas = []
+    class Falso:
+        ordens = {(False, False): [0, 1, 2]}
+        def __init__(self, tags, dataload_f, **k):
+            chamadas.append(Path(k["save_p"])); self.save_p = k["save_p"]; dataload_f()      # o ComparisonG real chama o dataload no __init__
+        def main(self, graph_const, exclude_node_group_attrs):
+            (Path(self.save_p) / "graph.json.gz").write_bytes(b"x" * 1000)
+            for nome in ("homo_euclidean_data.pt", "hetero_travel_length.pt"):
+                torch.save({"n": nome}, Path(self.save_p) / nome)
+    try:
+        _grafos._classe_comparison = lambda: Falso
+        _grafos.atributos_ignorados = lambda cg, CG: []
+        _grafos.time.sleep = lambda s: None
+        with tempfile.TemporaryDirectory() as raiz:
+            pasta = Path(raiz) / "cache" / "temporal_movel_1_5000"
+            _grafos.construir_hrn(sub, s_sub, cfg, pasta, ["homo_euclidiano", "hetero"])
+            assert sorted(f.name for f in pasta.iterdir()) == ["hetero_travel_length.pt", "homo_euclidean_data.pt", "meta.json"], \
+                "o cache leva só os .pt e o meta.json (sem o graph.json.gz e sem .tmp)"
+            assert len(chamadas) == 1 and not str(chamadas[0]).startswith(raiz) and not chamadas[0].exists(), "construção local, apagada depois"
+            assert torch.load(pasta / "hetero_travel_length.pt", weights_only=False) == {"n": "hetero_travel_length.pt"}
+            _grafos._classe_comparison = lambda: (_ for _ in ()).throw(AssertionError("deveria ler do cache"))
+            r = _grafos.construir_hrn(sub, s_sub, cfg, pasta, ["homo_euclidiano", "hetero"])
+            assert r["pasta"] == pasta and len(chamadas) == 1
+            # cópia: primeira tentativa falha, a segunda passa; arquivo truncado nunca vira o definitivo
+            orig = guardados[3]; falhas = {"n": 1}
+            def instavel(o, dest):
+                if falhas["n"]:
+                    falhas["n"] -= 1; raise OSError(107, "Transport endpoint is not connected")
+                return orig(o, dest)
+            _grafos.shutil.copyfile = instavel
+            fonte = Path(raiz) / "a.pt"; fonte.write_bytes(b"abc" * 100)
+            _copiar_para(fonte, Path(raiz) / "b.pt")
+            assert (Path(raiz) / "b.pt").read_bytes() == fonte.read_bytes() and not (Path(raiz) / "b.pt.tmp").exists()
+            _grafos.shutil.copyfile = lambda o, dest: Path(dest).write_bytes(b"abc")           # sempre truncado
+            try:
+                _copiar_para(fonte, Path(raiz) / "c.pt")
+                raise AssertionError("cópia truncada deveria falhar")
+            except OSError:
+                assert not (Path(raiz) / "c.pt").exists()
+    finally:
+        (_grafos._classe_comparison, _grafos.atributos_ignorados, _grafos.time.sleep, _grafos.shutil.copyfile) = guardados
+    ok("construir_hrn: grafos no disco local, só os .pt vão ao cache, leitura do cache e cópia com conferência de tamanho")
 
 
 if __name__ == "__main__":

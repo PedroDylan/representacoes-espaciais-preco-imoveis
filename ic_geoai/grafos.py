@@ -3,6 +3,8 @@
 import copy
 import json
 import pickle
+import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -173,6 +175,46 @@ def _classe_comparison():
                 return super().homograph(threshold=threshold, use_pois=use_pois, use_road=use_road, **kw)
             finally:
                 self.dis.calculate_distance = orig
+        def dump_road_subg_dataset(self, exclude_node_group_attrs, edge_group_attrs):
+            # Igual ao do repositório, exceto na lista de atributos por tipo de nó. O original lê só a primeira linha do graph.json.gz e dá
+            # KeyError se ela não tiver nós de algum tipo (por exemplo, um imóvel cujo raio não alcança nenhum nó da malha).
+            # Aqui cada tipo vem da primeira linha em que aparece; quando a primeira linha já tem os três, o resultado é o mesmo.
+            import gzip
+            import rustworkx as rx
+            import torch
+            from graphoperation import to_pyg
+            tipos = ("road", "pois", "target")
+            arq = self.save_p + "/graph.json.gz"
+            dataset = {"train_subgs": [], "val_subgs": [], "test_subgs": []}
+            node_group_attrs = {}
+            with gzip.open(arq, "rt", encoding="utf-8") as file:
+                for line in file:
+                    subg = rx.parse_node_link_json(json.loads(line))
+                    for n in subg.nodes():
+                        if n["node_label"] not in node_group_attrs:
+                            l = list(set(n.keys()).difference(exclude_node_group_attrs))
+                            node_group_attrs[n["node_label"]] = (["x", "y", "train_price"] if n["node_label"] == "target" else ["x", "y"]) + l
+                    if all(t in node_group_attrs for t in tipos):
+                        break
+            faltam = [t for t in tipos if t not in node_group_attrs]
+            if faltam:
+                raise RuntimeError(f"{arq} não tem nós do tipo {faltam} em nenhuma linha (arquivo vazio ou incompleto?)")
+            reshape_dict = {t: len(node_group_attrs[t]) for t in tipos}
+            for e in edge_group_attrs:
+                with gzip.open(arq, "rt", encoding="utf-8") as file:
+                    for line in file:
+                        subg = rx.parse_node_link_json(json.loads(line))
+                        data = to_pyg(subg, "hetero", node_group_attrs=node_group_attrs, edge_group_attr=e,
+                                      reshape_dict=reshape_dict, scaler=self.scalers, scaler_label=e)
+                        if data.graph_type == 0:
+                            dataset["train_subgs"].append(data)
+                        elif data.graph_type == 1:
+                            dataset["val_subgs"].append(data)
+                        elif data.graph_type == 2:
+                            dataset["test_subgs"].append(data)
+                        else:
+                            raise KeyError(f"tipo de grafo desconhecido: {data.graph_type}")
+                torch.save(dataset, self.save_p + "/hetero_travel_" + e + ".pt")
     return ComparisonGExp
 
 
@@ -188,8 +230,27 @@ def atributos_ignorados(cg, CG):
     return padrao + extras
 
 
+def _copiar_para(origem, destino, tentativas=3):
+    # Copia por um arquivo temporário, confere o tamanho e só então renomeia: uma queda no meio não deixa um .pt truncado que o cache aceitaria.
+    origem, destino = Path(origem), Path(destino)
+    tmp = destino.with_name(destino.name + ".tmp")
+    for t in range(tentativas):
+        try:
+            shutil.copyfile(origem, tmp)
+            if tmp.stat().st_size != origem.stat().st_size:
+                raise OSError(f"tamanho diferente depois da cópia ({tmp.stat().st_size} != {origem.stat().st_size})")
+            tmp.replace(destino)
+            return
+        except OSError as e:
+            if t == tentativas - 1:
+                raise
+            print(f"    cópia de {destino.name} falhou ({e}); nova tentativa em 30 s")
+            time.sleep(30)
+
+
 def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
     # Gera os arquivos do repositório (grafos) para esta divisão/repetição. Cache em `pasta`.
+    # A construção roda no disco local da máquina (o graph.json.gz tem centenas de MB, escritos aos poucos); só os .pt finais vão para `pasta`.
     import torch
     pasta = Path(pasta); pasta.mkdir(parents=True, exist_ok=True)
     dataload_f, info = fabrica_dataload(sub, s_sub, cfg)
@@ -204,12 +265,17 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
             print(f"    grafos lidos do cache ({pasta.name})")
             return {"cg": cg, "info": info, "pasta": pasta, "alvo_escalado": info["alvo_escalado"], "s": s_sub.to_numpy()}
     CG = _classe_comparison()
-    cg = CG(tags or HRN_TAGS, dataload_f, tolerance=30, adaptive_radius=True, steiner_tree=True, save_p=str(pasta))
+    local = Path(tempfile.gettempdir()) / "grafos_build" / pasta.name
+    shutil.rmtree(local, ignore_errors=True); local.mkdir(parents=True)
+    cg = CG(tags or HRN_TAGS, dataload_f, tolerance=30, adaptive_radius=True, steiner_tree=True, save_p=str(local))
     construtos = []
     if any(v.startswith("homo") for v in variantes): construtos.append("homo")
     if "hetero" in variantes: construtos.append("hetero")
     if construtos:
         cg.main(graph_const=construtos, exclude_node_group_attrs=atributos_ignorados(cg, CG))
+    for f in sorted(local.glob("*.pt")):
+        _copiar_para(f, pasta / f.name)
+    shutil.rmtree(local, ignore_errors=True)
     arq = {v: _arquivo_da_variante(v) for v in variantes}
     ant = json.loads(meta_f.read_text()) if meta_f.exists() else {"arquivos": {}, "ordens": {}}
     ant["arquivos"].update(arq)

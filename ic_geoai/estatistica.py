@@ -103,6 +103,55 @@ def agregar_repeticoes(deltas, clusters, n=5000, seed=0, bloco=250):
             "ic90": tuple(np.percentile(boot, [5, 95])), "p": p, "n_clusters": G}
 
 
+def bootstrap_cluster_estat(pares, clusters, estat="media", n=5000, seed=0, bloco=250):
+    # Diferença entre duas listas de modelos, com IC por bootstrap que reamostra clusters inteiros (a mesma reamostra vale para todos os pares).
+    # pares: lista de (A, B); A e B são APE por imóvel, em vetor ou em matriz (imóveis x sementes), com as mesmas linhas.
+    # delta = média sobre os pares de [média sobre as sementes de estat(A) - média sobre as sementes de estat(B)]; positivo = A erra mais.
+    # estat = "media" (MAPE) ou "mediana" (MdAPE; a diferença de medianas, não a mediana das diferenças).
+    pares = [(np.asarray(a, float).reshape(len(a), -1), np.asarray(b, float).reshape(len(b), -1)) for a, b in pares]
+    if estat == "media":
+        deltas = [A.mean(axis=1) - B.mean(axis=1) for A, B in pares]
+        return agregar_repeticoes(deltas, [clusters] * len(deltas), n=n, seed=seed, bloco=bloco)
+    if estat != "mediana":
+        raise ValueError(f"estat desconhecida: {estat}")
+    cod, G = _codigos(clusters)
+    ordem = np.argsort(cod, kind="stable")
+    cortes = np.searchsorted(cod[ordem], np.arange(G + 1))
+    membros = [ordem[cortes[g]:cortes[g + 1]] for g in range(G)]
+    amostra = lambda idx: float(np.mean([np.median(A[idx], axis=0).mean() - np.median(B[idx], axis=0).mean() for A, B in pares]))
+    rng = np.random.default_rng(seed)
+    boot = np.empty(n)
+    for i in range(n):
+        boot[i] = amostra(np.concatenate([membros[g] for g in rng.integers(0, G, G)]))
+    p = min(1.0, 2 * (1 + min((boot <= 0).sum(), (boot >= 0).sum())) / (n + 1))
+    return {"delta": amostra(np.arange(len(cod))), "ic95": tuple(np.percentile(boot, [2.5, 97.5])),
+            "ic90": tuple(np.percentile(boot, [5, 95])), "p": p, "n_clusters": G}
+
+
+def agregar_entre_execucoes(deltas, n=5000, seed=0):
+    # Inferência com a execução (janela de teste ou partição) como unidade: média das diferenças por execução, desvio entre execuções,
+    # IC e p-valor por bootstrap das execuções (percentil; p bilateral com correção de +1) e, como conferência para poucas execuções,
+    # IC e p de t de Student. Com menos de 6 execuções os dois são descritivos: o bootstrap de percentil fica estreito demais.
+    from scipy import stats
+    d = np.asarray(deltas, float)
+    d = d[~np.isnan(d)]
+    m = len(d)
+    if m == 0:
+        raise ValueError("agregar_entre_execucoes: nenhuma execução")
+    media = float(d.mean())
+    boot = d[np.random.default_rng(seed).integers(0, m, size=(n, m))].mean(axis=1)
+    saida = {"delta": media, "dp": float(d.std(ddof=1)) if m > 1 else float("nan"), "n_execucoes": m, "n_positivas": int((d > 0).sum()),
+             "ic95": tuple(np.percentile(boot, [2.5, 97.5])), "ic90": tuple(np.percentile(boot, [5, 95])),
+             "p": min(1.0, 2 * (1 + min((boot <= 0).sum(), (boot >= 0).sum())) / (n + 1))}
+    if m > 1:
+        ep = d.std(ddof=1) / np.sqrt(m)
+        saida["ic95_t"] = (media - stats.t.ppf(0.975, m - 1) * ep, media + stats.t.ppf(0.975, m - 1) * ep)
+        saida["p_t"] = float(2 * stats.t.sf(abs(media / ep), m - 1)) if ep > 0 else float("nan")
+    else:
+        saida["ic95_t"], saida["p_t"] = (float("nan"), float("nan")), float("nan")
+    return saida
+
+
 def tost_equivalencia(ic90, margem):
     # Equivalência declarada se o IC90 do delta cabe em (-margem, +margem).
     return bool(ic90[0] > -margem and ic90[1] < margem)

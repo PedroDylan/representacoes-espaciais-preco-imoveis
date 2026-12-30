@@ -1,6 +1,7 @@
 """Salvamento da execução e geração das saídas (seções 8.7 e 8.9)."""
 
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -13,6 +14,29 @@ import xgboost as xgb
 from .analises import _md, resumir
 from .estatistica import METRICAS, metricas
 from . import executor
+
+
+def versao_do_codigo():
+    # Hash do commit do código que gera a execução e se a árvore tinha mudanças sem commit; {} fora de um repositório git.
+    raiz = Path(__file__).resolve().parent.parent
+    def git(*a):
+        r = subprocess.run(["git", "-C", str(raiz), *a], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip())
+        return r.stdout.strip()
+    try:
+        return {"commit": git("rev-parse", "HEAD"), "arvore_limpa": git("status", "--porcelain", "--untracked-files=no") == ""}
+    except Exception:
+        return {}
+
+
+def config_json(cfg, extra_protocolo=None):
+    # Conteúdo do config.json: configuração, versões das bibliotecas, protocolo e versão do código.
+    versoes = {"numpy": np.__version__, "pandas": pd.__version__, "h3": h3.__version__,
+               "lightgbm": lgb.__version__, "xgboost": xgb.__version__}
+    protocolo = {"referencia_do_pareamento": "menor MAPE de validacao", "correcao_multiplas_comparacoes": "Holm",
+                 "moran_permutacoes": 499, "metricas": METRICAS, **(extra_protocolo or {})}
+    return {"config": cfg, "versoes": versoes, "protocolo": protocolo, "codigo": versao_do_codigo()}
 
 
 def salvar_execucao(res, previsoes, cfg):
@@ -28,11 +52,7 @@ def salvar_execucao(res, previsoes, cfg):
                           for k, s in executor.PREVISOES_DUAN.items()]).rename_axis("idx").reset_index()
         longo = longo.merge(duan, on=["idx", "divisao", "repeticao", "representacao", "modelo"], how="left")
     longo.to_csv(pasta / "previsoes_teste.csv", index=False)
-    versoes = {"numpy": np.__version__, "pandas": pd.__version__, "h3": h3.__version__,
-               "lightgbm": lgb.__version__, "xgboost": xgb.__version__}
-    protocolo = {"referencia_do_pareamento": "menor MAPE de validacao", "correcao_multiplas_comparacoes": "Holm",
-                 "moran_permutacoes": 499, "metricas": METRICAS}
-    (pasta / "config.json").write_text(json.dumps({"config": cfg, "versoes": versoes, "protocolo": protocolo}, indent=2, default=str))
+    (pasta / "config.json").write_text(json.dumps(config_json(cfg), indent=2, default=str))
     if "google.colab" in sys.modules and not str(pasta.resolve()).startswith("/content/drive"):
         print("Atenção: esta pasta fica no disco local do Colab e será apagada quando a sessão terminar. "
               "Use empacotar_resultados(pasta) para baixar um .zip ou aponte pasta_saida para o Google Drive.")

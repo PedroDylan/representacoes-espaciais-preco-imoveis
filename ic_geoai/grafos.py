@@ -13,7 +13,7 @@ import pandas as pd
 
 from .ambiente import display
 from .config import CONFIG
-from .divisoes import DIVISAO_PRONTA, dividir
+from .divisoes import DIVISAO_PRONTA, celulas_h3, dividir
 from .estatistica import ape, bootstrap_cluster_pareado, metricas
 from .executor import executar_sem_tocar_duan
 from .modelos import ModeloGWR, ModeloKrigagem
@@ -296,6 +296,8 @@ def construir_hrn(sub, s_sub, cfg, pasta, variantes, tags=None):
     return {"cg": cg, "info": info, "pasta": pasta, "alvo_escalado": info["alvo_escalado"], "s": s_sub.to_numpy()}
 
 
+SEMENTES_GNN = {}     # (divisão, repetição, variante) -> DataFrame com as previsões de teste de cada semente do treino final (uma coluna por semente)
+
 ESTUDO_OPTUNA = {"storage": None, "nome": None, "pasta": None, "drive": None}
 # definido por rodar_grafos: "pasta" é o disco local (SQLite do Optuna e checkpoints; o SQLite direto no Drive deu 'disk I/O error' depois de horas);
 # "drive" é a pasta de cache, que recebe uma cópia depois de cada trial e de cada checkpoint, e de onde se retoma numa sessão nova.
@@ -396,10 +398,32 @@ def _otimizar(objetivo, trials, seed):
     return estudo.best_trial.params
 
 
-def _arq_ckpt():
+def _arq_ckpt(k=0):
+    # Um checkpoint por semente do treino final: a semente 0 mantém o nome de sempre; as outras levam o sufixo _s<k>.
     if not (ESTUDO_OPTUNA.get("storage") and ESTUDO_OPTUNA.get("pasta") and ESTUDO_OPTUNA.get("nome")):
         return None
-    return Path(ESTUDO_OPTUNA["pasta"]) / "ckpt_treino" / f"{ESTUDO_OPTUNA['nome']}.pt"
+    sufixo = "" if k == 0 else f"_s{k}"
+    return Path(ESTUDO_OPTUNA["pasta"]) / "ckpt_treino" / f"{ESTUDO_OPTUNA['nome']}{sufixo}.pt"
+
+
+def _trazer_ckpts(n_sementes):
+    for k in range(n_sementes):
+        arq = _arq_ckpt(k)
+        if arq is not None:
+            _trazer_do_drive(f"ckpt_treino/{arq.name}", arq)
+
+
+def _limpar_ckpts(n_sementes):
+    # A variante terminou: os checkpoints de todas as sementes (local e no Drive) saem.
+    for k in range(n_sementes):
+        arq = _arq_ckpt(k)
+        if arq is None:
+            continue
+        arq.unlink(missing_ok=True)
+        try:
+            (Path(ESTUDO_OPTUNA["drive"]) / "ckpt_treino" / arq.name).unlink(missing_ok=True)
+        except (OSError, TypeError):
+            pass
 
 
 def _salvar_ckpt(arq, ep, modelo, otim, melhor, estado, sem, params):
@@ -435,17 +459,31 @@ def _retomar_ckpt(arq, modelo, otim, params):
     return ck["ep"], ck["melhor"], ck["estado"], ck["sem"]
 
 
-def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_busca, epocas, paciencia, seed, device):
+def _sementes_finais(treinar, params, seed, n_sementes):
+    # A busca de hiperparâmetros roda uma vez. O treino final repete com n_sementes sementes e os mesmos hiperparâmetros; a primeira
+    # continua o gerador da busca, como antes (n_sementes = 1 reproduz o resultado anterior) e as demais partem de seed + 1000 * k.
+    import torch
+    saidas, infos = [], []
+    for k in range(max(1, int(n_sementes))):
+        if k > 0:
+            torch.manual_seed(seed + 1000 * k)
+        o, i = treinar(k)
+        saidas.append({"val": o["val"], "te": o["te"]}); infos.append(i)
+    info = {**params, **infos[0]}
+    if len(saidas) > 1:
+        info["sementes_epocas_treinadas"] = [i["epocas_treinadas"] for i in infos]
+        info["sementes_val_mape_escalado"] = [i["val_mape_escalado"] for i in infos]
+    return {**saidas[0], "sementes": saidas}, info
+
+
+def _treino_final_homo(params, tr_g, val_g, test_g, ordem, s, alvo_esc, epocas, paciencia, device, k=0):
     import torch, schedulefree
     from model import HomoGNN
-    from paratune import objective_homo
     from utilis import mape, train, evaluate
-    torch.manual_seed(seed)
-    params = _otimizar(lambda t: objective_homo(t, tr_g, val_g, epocas_busca, device, mape), trials, seed)
     modelo = HomoGNN(params["out_channels_layer1"], params["dropout_layer1"], params["out_channels_layer2"],
                      params["dropout_layer2"], params["lin_channels"]).to(device)
     otim = schedulefree.AdamWScheduleFree(modelo.parameters(), lr=params["lr"])
-    arq = _arq_ckpt()
+    arq = _arq_ckpt(k)
     ini, melhor, estado, sem = _retomar_ckpt(arq, modelo, otim, params)
     ep = ini - 1
     for ep in range(ini, epocas):
@@ -470,26 +508,28 @@ def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_bus
         assert len(linhas) == len(pred) and np.allclose(y_g, alvo_esc[linhas], atol=1e-5), \
             "ordem dos nós do grafo homogêneo não bate com a tabela (alvo conferido)"
         saida[nome] = pd.Series(pred, index=linhas)
-    return saida, {**params, "epocas_treinadas": ep + 1, "val_mape_escalado": melhor}
+    return saida, {"epocas_treinadas": ep + 1, "val_mape_escalado": melhor}
 
 
-def _treinar_hetero(dataset, s, alvo_esc, trials, epocas_busca, epocas, paciencia, lote, seed, device):
-    import torch, schedulefree
-    from torch_geometric.loader import DataLoader
-    from model import HeteroGNN
-    from paratune import objective_hetero
-    from utilis import mape, train, evaluate
+def _treinar_homo(tr_g, val_g, test_g, p, ordem, s, alvo_esc, trials, epocas_busca, epocas, paciencia, seed, device, n_sementes=1):
+    import torch
+    from paratune import objective_homo
+    from utilis import mape
     torch.manual_seed(seed)
-    tr = DataLoader(dataset["train_subgs"], batch_size=lote, shuffle=True)
-    va = DataLoader(dataset["val_subgs"], batch_size=lote, shuffle=False)
-    te = DataLoader(dataset["test_subgs"], batch_size=lote, shuffle=False)       # shuffle=False: ordem das linhas de teste
-    nt, et = dataset["train_subgs"][0].node_types, dataset["train_subgs"][0].edge_types
-    params = _otimizar(lambda t: objective_hetero(t, tr, va, nt, et, epocas_busca, device, mape), trials, seed)
+    params = _otimizar(lambda t: objective_homo(t, tr_g, val_g, epocas_busca, device, mape), trials, seed)
+    return _sementes_finais(lambda k: _treino_final_homo(params, tr_g, val_g, test_g, ordem, s, alvo_esc, epocas, paciencia, device, k),
+                            params, seed, n_sementes)
+
+
+def _treino_final_hetero(params, tr, va, te, nt, et, s, alvo_esc, epocas, paciencia, device, k=0):
+    import torch, schedulefree
+    from model import HeteroGNN
+    from utilis import mape, train, evaluate
     modelo = HeteroGNN(nt, et, params["dict_out_channels"], params["pois_out_channels"], params["pois_drop_out"],
                        params["target_out_channels"], params["target_drop_out"], params["road_out_channels"],
                        params["road_drop_out"], params["all_out_channels"], params["all_drop_out"]).to(device)
     otim = schedulefree.AdamWScheduleFree(modelo.parameters(), lr=params["lr"])
-    arq = _arq_ckpt()
+    arq = _arq_ckpt(k)
     ini, melhor, estado, sem = _retomar_ckpt(arq, modelo, otim, params)
     ep = ini - 1
     for ep in range(ini, epocas):
@@ -511,13 +551,28 @@ def _treinar_hetero(dataset, s, alvo_esc, trials, epocas_busca, epocas, pacienci
         assert len(linhas) == len(pred) and np.allclose(y_g.numpy(), alvo_esc[linhas], atol=1e-5), \
             "ordem das previsões do grafo heterogêneo não bate com a tabela (alvo conferido)"
         saida[nome] = pd.Series(pred.numpy(), index=linhas)
-    return saida, {**params, "epocas_treinadas": ep + 1, "val_mape_escalado": melhor}
+    return saida, {"epocas_treinadas": ep + 1, "val_mape_escalado": melhor}
+
+
+def _treinar_hetero(dataset, s, alvo_esc, trials, epocas_busca, epocas, paciencia, lote, seed, device, n_sementes=1):
+    import torch
+    from torch_geometric.loader import DataLoader
+    from paratune import objective_hetero
+    from utilis import mape
+    torch.manual_seed(seed)
+    tr = DataLoader(dataset["train_subgs"], batch_size=lote, shuffle=True)
+    va = DataLoader(dataset["val_subgs"], batch_size=lote, shuffle=False)
+    te = DataLoader(dataset["test_subgs"], batch_size=lote, shuffle=False)       # shuffle=False: ordem das linhas de teste
+    nt, et = dataset["train_subgs"][0].node_types, dataset["train_subgs"][0].edge_types
+    params = _otimizar(lambda t: objective_hetero(t, tr, va, nt, et, epocas_busca, device, mape), trials, seed)
+    return _sementes_finais(lambda k: _treino_final_hetero(params, tr, va, te, nt, et, s, alvo_esc, epocas, paciencia, device, k),
+                            params, seed, n_sementes)
 
 
 class ModeloGrafo:
     # R3, R4 (GNN homogênea, distância euclidiana ou viária, sem/com POIs) e R5 (HeteroRoadNet).
     # Contrato: ajustar_e_prever(dados_hrn, sub, s_sub, cfg, seed) -> pred_val, pred_te em R$/m² (escala original),
-    # indexados pelo índice da subamostra `sub`.
+    # indexados pelo índice da subamostra `sub` (semente 0), e "sementes": a lista com as previsões de todas as sementes do treino final.
     variantes = ("homo_euclidiano", "homo_via", "homo_euclidiano_poi", "homo_via_poi",
                  "homo_euclidiano_sem_arestas", "homo_euclidiano_poi_sem_arestas", "hetero")
 
@@ -529,26 +584,49 @@ class ModeloGrafo:
         import torch
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         g = params_grafos(cfg)
+        n_sem = max(1, int(cfg.get("grafos_sementes") or 1))
         s, alvo_esc, info = dados["s"], dados["alvo_escalado"], dados["info"]
         if self.variante == "hetero":
             dataset = torch.load(dados["pasta"] / "hetero_travel_length.pt", weights_only=False)
-            pred, params = _treinar_hetero(dataset, s, alvo_esc, g["trials"], g["epocas_busca"], g["epocas"], g["paciencia"], g["lote"], seed, device)
+            pred, params = _treinar_hetero(dataset, s, alvo_esc, g["trials"], g["epocas_busca"], g["epocas"], g["paciencia"], g["lote"], seed, device, n_sem)
         else:
             arq, chave = HRN_VARIANTES[self.variante]
             tr_g, val_g, test_g = torch.load(dados["pasta"] / arq, weights_only=False)
             if self.variante.endswith("_sem_arestas"):
                 tr_g, val_g, test_g = sem_arestas(tr_g), sem_arestas(val_g), sem_arestas(test_g)
             pred, params = _treinar_homo(tr_g, val_g, test_g, None, dados["cg"].ordens[chave], s, alvo_esc,
-                                         g["trials"], g["epocas_busca"], g["epocas"], g["paciencia"], seed, device)
+                                         g["trials"], g["epocas_busca"], g["epocas"], g["paciencia"], seed, device, n_sem)
         pos = sub.index.to_numpy()
-        pv, pt = reverter_alvo(pred["val"].to_numpy(), info), reverter_alvo(pred["te"].to_numpy(), info)
-        return {"pred_val": pd.Series(pv, index=pos[pred["val"].index.to_numpy()]),
-                "pred_te": pd.Series(pt, index=pos[pred["te"].index.to_numpy()]), "params": params}
+        volta = lambda x: pd.Series(reverter_alvo(x.to_numpy(), info), index=pos[x.index.to_numpy()])
+        sementes = [{"pred_val": volta(x["val"]), "pred_te": volta(x["te"])} for x in pred["sementes"]]
+        return {"pred_val": sementes[0]["pred_val"], "pred_te": sementes[0]["pred_te"], "params": params, "sementes": sementes}
 
 
 def ModeloEspacialClassico(nome):
     # GWR e krigagem estão implementados na seção 7 (ModeloGWR, ModeloKrigagem) e rodam no executor.
     return {"GWR": ModeloGWR, "Krigagem": ModeloKrigagem}[nome]()
+
+
+def metricas_sementes(y, P):
+    # Média, entre as sementes, das métricas de cada semente (a diferença entre dois modelos, a média das diferenças por semente). Devolve também
+    # o desvio-padrão do MAPE entre as sementes (0 com uma semente só).
+    ms = [metricas(np.asarray(y, float), P[c].to_numpy()) for c in P.columns]
+    medias = {k: float(np.mean([m[k] for m in ms])) for k in ms[0]}
+    return medias, (float(np.std([m["MAPE"] for m in ms], ddof=1)) if len(ms) > 1 else 0.0)
+
+
+def matriz_sementes(chave, previsao):
+    # Previsões de teste de todas as sementes da GNN `chave` = (divisão, repetição, variante). Se o registro não tem a chave, ou tem outra
+    # coisa na coluna da semente 0 (resto de outra execução), usa só a previsão recebida, como uma semente.
+    P = SEMENTES_GNN.get(chave)
+    if P is not None and P.index.equals(previsao.index) and np.allclose(P.iloc[:, 0].to_numpy(), previsao.to_numpy(), equal_nan=True):
+        return P
+    return previsao.to_frame(0)
+
+
+def ape_sementes(y, P):
+    # APE de cada semente, em matriz (imóveis x sementes)
+    return np.column_stack([ape(y, P[c].to_numpy()) for c in P.columns])
 
 
 def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=None, pasta=None, tags=None):
@@ -566,9 +644,12 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     pend = [v for v in variantes if not arq_v(v).exists()]
     linhas, prev = [], {}
     y_va, y_te = sub.loc[s_sub == 1, cfg["col_alvo"]], sub.loc[s_sub == 2, cfg["col_alvo"]]
+    n_sem = max(1, int(cfg.get("grafos_sementes") or 1))
     for v in variantes:                                   # o que já terminou é lido do disco
         if v not in pend:
-            lin, pt = pickle.load(open(arq_v(v), "rb"))
+            obj = pickle.load(open(arq_v(v), "rb"))       # (linha, previsão da semente 0) ou, desde as sementes, (linha, semente 0, todas as sementes)
+            lin, pt = obj[0], obj[1]
+            SEMENTES_GNN[(divisao, rep_i, v)] = obj[2] if len(obj) > 2 else pt.to_frame(0)
             linhas.append(lin); prev[(divisao, rep_i, v, "GNN")] = pt
     t_g = time.time()                                     # construção dos grafos: uma vez por divisão/repetição
     dados = construir_hrn(sub, s_sub, cfg, sub_dir, pend, tags) if pend else None
@@ -583,22 +664,23 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     for v in pend:
         t0 = time.time()
         ESTUDO_OPTUNA["nome"] = f"{divisao}_{rep_i}_{len(sub)}_{v}"
-        _trazer_do_drive(f"ckpt_treino/{ESTUDO_OPTUNA['nome']}.pt", _arq_ckpt())
+        _trazer_ckpts(n_sem)
         r = ModeloGrafo(v).ajustar_e_prever(dados, sub, s_sub, cfg, seed)
-        pv, pt = r["pred_val"].loc[y_va.index], r["pred_te"].loc[y_te.index]
+        pt_sem = pd.concat([x["pred_te"].loc[y_te.index] for x in r["sementes"]], axis=1, keys=range(len(r["sementes"])))
+        pv_sem = pd.concat([x["pred_val"].loc[y_va.index] for x in r["sementes"]], axis=1, keys=range(len(r["sementes"])))
+        pt = pt_sem[0]                                          # semente 0: a previsão "única" de sempre
+        SEMENTES_GNN[(divisao, rep_i, v)] = pt_sem
         prev[(divisao, rep_i, v, "GNN")] = pt
-        m_te, m_va = metricas(y_te.to_numpy(), pt.to_numpy()), metricas(y_va.to_numpy(), pv.to_numpy())
+        m_te, dp_te = metricas_sementes(y_te, pt_sem)           # média das métricas por semente
+        m_va, dp_va = metricas_sementes(y_va, pv_sem)
         linhas.append({"divisao": divisao, "repeticao": rep_i, "representacao": v, "modelo": "GNN", "n_amostra": len(sub),
                        "melhores_params": json.dumps(r["params"], default=str), "tempo_s": round(time.time() - t0, 1), "tempo_grafos_s": tempo_grafos,
-                       **{"teste_" + k: x for k, x in m_te.items()}, **{"val_" + k: x for k, x in m_va.items()}})
-        _gravar_pickle((linhas[-1], pt), arq_v(v))              # salva já, variante a variante
-        print(f"    {v}: MAPE de teste {m_te['MAPE']:.2f} | validação {m_va['MAPE']:.2f} | {linhas[-1]['tempo_s']:.0f} s")
-        if _arq_ckpt() is not None:
-            _arq_ckpt().unlink(missing_ok=True)
-            try:
-                (Path(ESTUDO_OPTUNA["drive"]) / "ckpt_treino" / _arq_ckpt().name).unlink(missing_ok=True)
-            except OSError:
-                pass
+                       **{"teste_" + k: x for k, x in m_te.items()}, **{"val_" + k: x for k, x in m_va.items()},
+                       "n_sementes": pt_sem.shape[1], "teste_MAPE_dp_sementes": dp_te, "val_MAPE_dp_sementes": dp_va})
+        _gravar_pickle((linhas[-1], pt, pt_sem), arq_v(v))      # salva já, variante a variante
+        extra = f" (dp {dp_te:.2f} entre {pt_sem.shape[1]} sementes)" if pt_sem.shape[1] > 1 else ""
+        print(f"    {v}: MAPE de teste {m_te['MAPE']:.2f}{extra} | validação {m_va['MAPE']:.2f} | {linhas[-1]['tempo_s']:.0f} s")
+        _limpar_ckpts(len(r["sementes"]))
     # referência tabular na mesma subamostra e partição
     DIVISAO_PRONTA[seed] = s_sub
     cfg_ref = dict(cfg, divisoes=["pronta"], n_repeticoes=1, seed=seed, checkpoint=False)
@@ -612,41 +694,48 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     return pd.DataFrame(linhas), prev, prev_ref, res_ref
 
 
-def _clusters(sub):
-    # clusters do bootstrap: grupo_coord; sem essa coluna, cada linha é um cluster
+def _clusters(sub, cfg=None):
+    # clusters do bootstrap: grupo_coord (padrão) ou célula H3 de resolução cfg["bootstrap_h3_res"] (bootstrap_cluster = "h3");
+    # sem a coluna grupo_coord, cada linha é um cluster
+    if cfg and cfg.get("bootstrap_cluster") == "h3":
+        return pd.Series(celulas_h3(sub, cfg.get("bootstrap_h3_res", 8)), index=sub.index)
     return pd.Series(sub["grupo_coord"].to_numpy() if "grupo_coord" in sub.columns else np.arange(len(sub)), index=sub.index)
 
 
 def comparar_arestas(prev, sub, cfg, n_boot=2000):
     # Efeito do grafo: delta = MAPE(com arestas) - MAPE(sem arestas), em pp, na mesma subamostra, mesma partição e mesmas variáveis.
-    # Positivo = as arestas pioram o resultado; negativo = ajudam. IC por bootstrap em cluster (grupo_coord).
-    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub)
-    por_nome = {k[2]: p for k, p in prev.items()}
+    # Positivo = as arestas pioram o resultado; negativo = ajudam. IC por bootstrap em cluster. Com várias sementes, o APE de cada imóvel
+    # é a média das sementes (o delta é a média dos deltas por semente).
+    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub, cfg)
+    por_nome = {k[2]: (k, p) for k, p in prev.items()}
     linhas = []
     for base in ("homo_euclidiano", "homo_euclidiano_poi"):
         if base not in por_nome or base + "_sem_arestas" not in por_nome:
             continue
-        pc, ps = por_nome[base], por_nome[base + "_sem_arestas"]
-        idx = pc.index.intersection(ps.index); y = alvo.loc[idx].to_numpy()
-        a_c, a_s = ape(y, pc.loc[idx].to_numpy()), ape(y, ps.loc[idx].to_numpy())
+        (kc, pc), (ks, ps) = por_nome[base], por_nome[base + "_sem_arestas"]
+        Pc, Ps = matriz_sementes(kc[:3], pc), matriz_sementes(ks[:3], ps)
+        idx = Pc.index.intersection(Ps.index); y = alvo.loc[idx].to_numpy()
+        a_c, a_s = ape_sementes(y, Pc.loc[idx]).mean(axis=1), ape_sementes(y, Ps.loc[idx]).mean(axis=1)
         r = bootstrap_cluster_pareado(100 * (a_c - a_s), np.zeros(len(idx)), cl.loc[idx].to_numpy(), n=n_boot, seed=cfg["seed"])
         linhas.append({"variante": base, "delta_MAPE_pp(com arestas - sem arestas)": round(r["delta"], 3),
-                       "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx),
+                       "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx), "n_sementes": Pc.shape[1],
                        "teste_MAPE_com_arestas": round(100 * float(np.mean(a_c)), 3), "teste_MAPE_sem_arestas": round(100 * float(np.mean(a_s)), 3)})
     return pd.DataFrame(linhas)
 
 
 def comparar_grafos(prev_grafo, prev_ref, sub, cfg, n_boot=2000):
-    # delta = MAPE(GNN) - MAPE(referência tabular) em pp, por cluster (grupo_coord), na mesma subamostra e partição.
-    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub)
+    # delta = MAPE(GNN) - MAPE(referência tabular) em pp, por cluster, na mesma subamostra e partição. Com várias sementes, o APE de cada
+    # imóvel é a média das sementes (o delta é a média dos deltas por semente).
+    alvo, cl = sub[cfg["col_alvo"]], _clusters(sub, cfg)
     linhas = []
     for kg, pg in prev_grafo.items():
+        Pg = matriz_sementes(kg[:3], pg)
         for kr, pr in prev_ref.items():
-            idx = pg.index.intersection(pr.index); y = alvo.loc[idx].to_numpy()
-            d = 100 * (ape(y, pg.loc[idx].to_numpy()) - ape(y, pr.loc[idx].to_numpy()))
+            idx = Pg.index.intersection(pr.index); y = alvo.loc[idx].to_numpy()
+            d = 100 * (ape_sementes(y, Pg.loc[idx]).mean(axis=1) - ape(y, pr.loc[idx].to_numpy()))
             r = bootstrap_cluster_pareado(d, np.zeros(len(d)), cl.loc[idx].to_numpy(), n=n_boot, seed=cfg["seed"])
             linhas.append({"grafo": kg[2], "referencia": f"{kr[2]} · {kr[3]}", "delta_MAPE_pp(GNN - tabular)": round(r["delta"], 3),
-                           "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx)})
+                           "ic95": f"[{r['ic95'][0]:.3f}; {r['ic95'][1]:.3f}]", "n_teste": len(idx), "n_sementes": Pg.shape[1]})
     return pd.DataFrame(linhas)
 
 
@@ -666,6 +755,15 @@ def salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref,
         abl.insert(0, "divisao", divisao); abl.insert(1, "repeticao", rep_i)
     pasta_ref = Path(pasta) / "referencia_tabular"; pasta_ref.mkdir(parents=True, exist_ok=True)
     _gravar_pickle((ref, cmp, abl), pasta_ref / f"{divisao}_{rep_i}_{len(sub)}.pkl")
+    gnn_p = {l["representacao"]: matriz_sementes((divisao, rep_i, l["representacao"]), prev[(divisao, rep_i, l["representacao"], "GNN")])
+             for l in linhas if (divisao, rep_i, l["representacao"], "GNN") in prev}
+    if gnn_p:                                             # previsões de teste de cada GNN (todas as sementes) e das referências, para a análise por execução
+        idx = next(iter(gnn_p.values())).index
+        pasta_prev = Path(pasta) / "previsoes_execucao"; pasta_prev.mkdir(parents=True, exist_ok=True)
+        _gravar_pickle({"divisao": divisao, "repeticao": rep_i, "n_amostra": len(sub), "y": sub.loc[idx, cfg["col_alvo"]],
+                        "cluster": _clusters(sub, cfg).loc[idx], "gnn": gnn_p,
+                        "ref": {f"{k[2]} · {k[3]}": p.loc[idx].to_frame(0) for k, p in prev_ref.items()}},
+                       pasta_prev / f"{divisao}_{rep_i}_{len(sub)}.pkl")
     return ref, cmp, abl
 
 

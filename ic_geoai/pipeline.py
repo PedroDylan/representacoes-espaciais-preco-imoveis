@@ -1,5 +1,6 @@
 """Fluxo completo do notebook, na mesma ordem das células, dividido em etapas."""
 
+import json
 import time
 import zipfile
 from pathlib import Path
@@ -17,7 +18,8 @@ from .complementares import (
     erro_por_observaveis, exp_alvo_deflacionado, exp_fallback_te, exp_sensibilidade_corte, exp_tipo_atributo,
     ganho_da_localizacao, mape_na_faixa, sensibilidade_margem, tabela_janelas,
 )
-from .config import CONFIG, PERFIS, preparar_pastas
+from .config import CONFIG, FASES, PERFIS, preparar_pastas
+from .confirmatoria import escrever_confirmatoria
 from .dados import (
     FORTALEZA, adicionar_grupos, baixar_pois_osm, bbox_dos_imoveis, carregar_fortaleza, carregar_melbourne,
     configurar_fortaleza, gerar_cidade_sintetica, obter_pois, preparar_df, resumo_pois,
@@ -30,7 +32,7 @@ from .executor import corrigir_checkpoint_pois, executar_experimento, montar_com
 from .grafos import carregar_referencias_grafos, carregar_resultados_grafos, executar_grafos
 from .modelos import MODELOS, registrar_modelos
 from .representacoes import montar_representacoes
-from .saidas import gerar_saidas, salvar_execucao
+from .saidas import config_json, gerar_saidas, salvar_execucao
 from .testes import testes_grafos, testes_itens_2_9, testes_v5
 
 
@@ -43,8 +45,10 @@ def etapa_preparar(sobrescritas=None):
 
     cidade = CONFIG["cidade"]
     CONFIG.update(PERFIS[cidade])
+    CONFIG.update(FASES.get(CONFIG.get("fase"), {}))   # fase confirmatória: janelas, sementes e inferência do PROTOCOLO.md
     if CONFIG["modo"] == "fumaca":                   # teste rápido de todo o fluxo: 5.000 linhas, 1 repetição, 1 modelo
-        CONFIG.update(amostra=5000, n_repeticoes=1, n_iter_busca=3, n_boot=200, grafos_repeticoes=[0])
+        CONFIG.update(amostra=5000, n_repeticoes=1, n_iter_busca=3, n_boot=200, grafos_repeticoes=[0],
+                      grafos_repeticoes_por_divisao={"blocos_h3": [0]})
         MODELOS_ATIVOS = ["Ridge"]
     else:
         MODELOS_ATIVOS = ["Ridge", "RandomForest", "LightGBM", "XGBoost"]
@@ -325,6 +329,10 @@ def etapa_grafos(estado):
     else:
         print("Nenhum resultado de GNN no cache ainda.")
     REF_GRAFOS, CMP_GRAFOS, ARESTAS_GRAFOS = carregar_referencias_grafos(CONFIG)
+    cluster = (f"células H3 de resolução {CONFIG.get('bootstrap_h3_res', 8)}" if CONFIG.get("bootstrap_cluster") == "h3"
+               else "coordenada (grupo_coord)")
+    sementes = (f" Cada GNN foi treinada com {CONFIG['grafos_sementes']} sementes (mesmos hiperparâmetros); o APE de cada imóvel é a média das sementes."
+                if CONFIG.get("grafos_sementes", 1) > 1 else "")
     if len(CMP_GRAFOS):
         print("\nGNN x referência tabular, mesma subamostra e partição (delta = MAPE da GNN - MAPE do LightGBM, em pp):")
         display(CMP_GRAFOS)
@@ -333,7 +341,7 @@ def etapa_grafos(estado):
         (Path(CONFIG["pasta_saidas"]) / "grafos_vs_tabular.md").write_text(
             "# GNN x referência tabular (mesma subamostra e mesma partição)\n\n"
             "delta = MAPE de teste da GNN - MAPE de teste do LightGBM, em pontos percentuais; positivo = a GNN erra mais. "
-            "O IC 95% vem de bootstrap por clusters de coordenada (grupo_coord) sobre as linhas de teste da subamostra.\n\n"
+            "O IC 95% vem de bootstrap por clusters de " + cluster + " sobre as linhas de teste da subamostra." + sementes + "\n\n"
             + _md(CMP_GRAFOS, index=False) + "\n\n## Média entre repetições\n\n" + _md(resumo, index=False) + "\n", encoding="utf-8")
     else:
         print("Sem comparação GNN x tabular no cache ainda.")
@@ -346,7 +354,7 @@ def etapa_grafos(estado):
             "# Efeito das arestas nas GNNs homogêneas\n\n"
             "Cada linha compara a GNN com o grafo de vizinhança e a mesma rede sem nenhuma aresta (mesmas variáveis, mesma partição, mesma subamostra). "
             "delta = MAPE com arestas - MAPE sem arestas, em pontos percentuais; positivo = o grafo piora, negativo = o grafo ajuda. "
-            "O IC 95% vem de bootstrap por clusters de coordenada.\n\n"
+            "O IC 95% vem de bootstrap por clusters de " + cluster + "." + sementes + "\n\n"
             + _md(ARESTAS_GRAFOS, index=False) + "\n\n## Média entre repetições\n\n" + _md(resumo_a, index=False) + "\n", encoding="utf-8")
     estado.RESULTADOS_GRAFOS = RESULTADOS_GRAFOS
     estado.TAB_GRAFOS = TAB_GRAFOS
@@ -386,7 +394,49 @@ def etapa_entrega(estado):
     print("Arquivo gerado:", destino.resolve(), f"({destino.stat().st_size/1e6:.1f} MB)")
 
 
+def etapa_confirmatoria(estado):
+    """Hipóteses H1 a H3 do PROTOCOLO.md, a partir das previsões por execução que as GNNs já gravaram."""
+    por_ex, resumo = escrever_confirmatoria(CONFIG)
+    if len(resumo):
+        print(f"\nH1 a H3, métrica primária {CONFIG.get('metrica_primaria')} (delta em pp; positivo = o primeiro modelo erra mais):")
+        display(resumo[["metrica", "hipotese", "divisao", "n_execucoes", "delta_medio_pp", "dp_entre_execucoes_pp", "ic95_bootstrap",
+                        "p_bootstrap", "p_holm", "decisao"]].round(4))
+    estado.CONFIRMATORIA_POR_EXECUCAO, estado.CONFIRMATORIA = por_ex, resumo
+
+
+def etapa_entrega_confirmatoria(estado):
+    """Junta o que a fase confirmatória gerou em um .zip, sem tocar na entrega da fase exploratória."""
+    destino = Path(CONFIG["pasta_saida"]) / "entrega_confirmatoria.zip"
+    with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("config.json", json.dumps(config_json(CONFIG, {"fase": "confirmatorio"}), indent=2, default=str))
+        for f in sorted(Path(CONFIG["pasta_saidas"]).glob("*")):
+            if f.suffix in (".md", ".csv"):
+                z.write(f, f"saidas/{f.name}")
+        pg = Path(CONFIG.get("pasta_grafos", "grafos_cache"))
+        for sub in ("resultados_grafos", "previsoes_execucao", "referencia_tabular"):
+            for f in sorted((pg / sub).glob("*.pkl")) if (pg / sub).exists() else []:
+                z.write(f, f"{sub}/{f.name}")
+        for nome, tab in (("resultados_grafos.csv", getattr(estado, "TAB_GRAFOS", pd.DataFrame())),
+                          ("referencia_tabular_mesma_amostra.csv", getattr(estado, "REF_GRAFOS", pd.DataFrame())),
+                          ("grafos_vs_tabular.csv", getattr(estado, "CMP_GRAFOS", pd.DataFrame())),
+                          ("grafos_efeito_das_arestas.csv", getattr(estado, "ARESTAS_GRAFOS", pd.DataFrame()))):
+            if not tab.empty:
+                z.writestr(nome, tab.to_csv(index=False))
+    print("Arquivo gerado:", destino.resolve(), f"({destino.stat().st_size/1e6:.1f} MB)")
+
+
+def executar_confirmatorio(sobrescritas=None):
+    """Fase confirmatória: só as GNNs e a referência tabular na mesma subamostra, com as janelas e as sementes do protocolo."""
+    estado = etapa_preparar({**(sobrescritas or {}), "fase": "confirmatorio"})
+    etapa_grafos(estado)
+    etapa_confirmatoria(estado)
+    etapa_entrega_confirmatoria(estado)
+    return estado
+
+
 def executar(sobrescritas=None):
+    if (sobrescritas or {}).get("fase") == "confirmatorio":
+        return executar_confirmatorio(sobrescritas)
     estado = etapa_preparar(sobrescritas)
     etapa_tabulares(estado)
     etapa_analises(estado)

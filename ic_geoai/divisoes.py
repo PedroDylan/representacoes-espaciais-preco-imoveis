@@ -15,25 +15,34 @@ def dividir_temporal(df, taxas, col_data):
     return s
 
 
-def dividir_temporal_movel(df, taxas, col_data, k):
+def dividir_temporal_movel(df, taxas, col_data, k, largura=None, min_treino=0.3):
     # Origem móvel: a repetição k usa a k-ésima janela de teste, contando do fim da série. A janela de teste tem
-    # metade da fração de teste (taxas[2] / 2), a validação (taxas[1]) vem logo antes e o treino é tudo o que vem antes.
-    # Registros posteriores ao teste ficam com -1 (não são usados), para o treino nunca ver o futuro.
+    # metade da fração de teste (taxas[2] / 2), ou `largura` (fração dos dados) quando informada; a validação (taxas[1])
+    # vem logo antes e o treino é tudo o que vem antes. Registros posteriores ao teste ficam com -1 (não são usados),
+    # para o treino nunca ver o futuro. A repetição para quando o treino ficaria com menos de `min_treino` dos dados.
     if k < 0:
         raise ValueError("temporal_movel: o índice da repetição não pode ser negativo")
     ordem = df[col_data].sort_values(kind="stable").index
     n = len(df)
-    w, v = int(n * taxas[2] / 2), int(n * taxas[1])
+    w, v = int(n * (largura if largura else taxas[2] / 2)), int(n * taxas[1])
     fim = n - k * w
     ini_te, ini_va = fim - w, fim - w - v
-    if ini_va < int(0.3 * n):
-        raise ValueError(f"temporal_movel: a repetição {k} deixaria menos de 30% dos dados no treino "
-                         f"(use no máximo {int((0.7 * n - w - v) // w) + 1} repetições)")
+    if ini_va < int(min_treino * n):
+        raise ValueError(f"temporal_movel: a repetição {k} deixaria menos de {min_treino:.0%} dos dados no treino "
+                         f"(use no máximo {int((n_max_janelas(n, w, v, min_treino)))} repetições)")
     s = pd.Series(-1, index=df.index)
     s.loc[ordem[:ini_va]] = 0
     s.loc[ordem[ini_va:ini_te]] = 1
     s.loc[ordem[ini_te:fim]] = 2
     return s
+
+
+def n_max_janelas(n, w, v, min_treino=0.3):
+    # número máximo de janelas da origem móvel com esta largura (w e v em linhas)
+    k = 0
+    while n - (k + 1) * w - v >= int(min_treino * n):
+        k += 1
+    return k
 
 
 DIVISAO_PRONTA = {}  # semente -> partição pronta (seção 9)
@@ -89,9 +98,9 @@ def dividir_por_grupo(chaves, taxas, seed, indice):
     return pd.Series([destino[c] for c in chaves], index=indice)
 
 
-def dividir_temporal_movel_excl(df, taxas, col_data, k):
+def dividir_temporal_movel_excl(df, taxas, col_data, k, largura=None, min_treino=0.3):
     # Como a origem móvel, mas remove de treino/validação as linhas cuja coordenada aparece no teste da repetição.
-    s = dividir_temporal_movel(df, taxas, col_data, k)
+    s = dividir_temporal_movel(df, taxas, col_data, k, largura, min_treino)
     coords_teste = set(df.loc[s == 2, "grupo_coord"])
     remover = (s.isin([0, 1])) & df["grupo_coord"].isin(coords_teste)
     META_DIV[("temporal_movel_excl", k)] = {"descartados_coord": int(remover.sum())}
@@ -103,9 +112,11 @@ def dividir(df, tipo, cfg, seed):
     if tipo == "temporal":
         return dividir_temporal(df, cfg["taxas"], cfg["col_data"])
     if tipo == "temporal_movel":                 # a repetição é inferida da semente (seed = cfg["seed"] + repetição)
-        return dividir_temporal_movel(df, cfg["taxas"], cfg["col_data"], seed - cfg["seed"])
+        return dividir_temporal_movel(df, cfg["taxas"], cfg["col_data"], seed - cfg["seed"],
+                                      cfg.get("janela_frac"), cfg.get("min_treino_frac", 0.3))
     if tipo == "temporal_movel_excl":            # sem coordenadas compartilhadas entre treino/val e teste
-        s = dividir_temporal_movel_excl(df, cfg["taxas"], cfg["col_data"], seed - cfg["seed"])
+        s = dividir_temporal_movel_excl(df, cfg["taxas"], cfg["col_data"], seed - cfg["seed"],
+                                        cfg.get("janela_frac"), cfg.get("min_treino_frac", 0.3))
         META_DIV[(tipo, seed)] = META_DIV.pop((tipo, seed - cfg["seed"]))
         return s
     if tipo == "blocos_h3":

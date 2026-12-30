@@ -70,6 +70,14 @@ class Cfg:
                                                            "homo_euclidiano_sem_arestas", "homo_euclidiano_poi_sem_arestas", "hetero"])
     grafos_orcamento_min: float = None           # para com folga depois deste tempo (minutos); o que terminou fica salvo
     diag_codificacao: bool = False               # experimento diagnóstico da codificação em blocos H3 + sensibilidades
+    # fase confirmatória (PROTOCOLO.md); os padrões abaixo reproduzem a execução exploratória
+    fase: str = "exploratorio"                   # "exploratorio" ou "confirmatorio" (aplica FASES["confirmatorio"] e usa pastas próprias)
+    janela_frac: float = None                    # largura da janela de teste da origem móvel, como fração dos dados (None = taxas[2] / 2)
+    min_treino_frac: float = 0.3                 # a origem móvel para antes de deixar menos que esta fração dos dados no treino
+    grafos_sementes: int = 1                     # sementes do treino final de cada GNN (a busca do Optuna roda uma vez; 3 no protocolo confirmatório)
+    bootstrap_cluster: str = "coord"             # cluster do bootstrap nas comparações das GNNs: "coord" (grupo_coord) ou "h3"
+    bootstrap_h3_res: int = 8                    # resolução H3 quando bootstrap_cluster = "h3"
+    metrica_primaria: str = "MAPE"               # métrica das hipóteses H1 a H3 ("MdAPE" no protocolo confirmatório)
     # revisão metodológica (itens 2 a 9); o padrão não altera o protocolo
     te_fallback: str = None                      # codificação com preço: None = categoria não vista recebe a média global; "pai" = média suavizada da célula-mãe
     te_pai_res: int = None                       # resolução da célula-mãe (None = h3_res_blocos - 1)
@@ -90,6 +98,20 @@ CFG = Cfg()
 CONFIG = CFG.to_dict()                           # o restante do notebook continua lendo o dicionário CONFIG
 
 
+# Desvios do perfil na fase confirmatória (PROTOCOLO.md, seções 3 a 6). Janelas de 5% dos dados: 10 janelas deixam pelo menos 40% no treino.
+FASES = {
+    "confirmatorio": dict(
+        janela_frac=0.05,
+        grafos_divisoes=["temporal_movel", "blocos_h3"],
+        grafos_repeticoes=list(range(10)),
+        grafos_repeticoes_por_divisao={"blocos_h3": [0, 1, 2]},
+        grafos_sementes=3,
+        bootstrap_cluster="h3", bootstrap_h3_res=8,
+        metrica_primaria="MdAPE",
+    ),
+}
+
+
 def preparar_pastas(cfg):
     base = None
     if cfg.get("usar_drive") and "google.colab" in sys.modules:
@@ -106,9 +128,14 @@ def preparar_pastas(cfg):
         cfg["pasta_saidas"] = str(base / "saidas")
     else:
         cfg.setdefault("pasta_grafos", "grafos_cache")
+    def sufixar(chaves, sufixo):                          # idempotente: CONFIG sobrevive a mais de uma chamada na mesma sessão
+        for k in chaves:
+            atual = str(cfg[k]).rstrip("/\\")
+            cfg[k] = atual if sufixo in atual else atual + sufixo
+    if cfg.get("fase") == "confirmatorio":                # janelas diferentes: o cache dos grafos e as saídas da exploratória não servem
+        sufixar(("pasta_grafos", "pasta_saidas"), "_confirmatorio")
     if cfg.get("modo") == "fumaca":                       # o teste rápido usa pastas próprias, sem misturar com a execução completa
-        for k in ("pasta_saida", "pasta_grafos", "pasta_saidas"):
-            cfg[k] = str(cfg[k]).rstrip("/\\") + "_fumaca"
+        sufixar(("pasta_saida", "pasta_grafos", "pasta_saidas"), "_fumaca")
     for k in ("pasta_saida", "pasta_grafos"):
         Path(cfg[k]).mkdir(parents=True, exist_ok=True)
     print("resultados e checkpoint:", cfg["pasta_saida"], "| cache dos grafos:", cfg["pasta_grafos"])

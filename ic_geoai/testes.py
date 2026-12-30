@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import pickle
 import tempfile
 from pathlib import Path
 
@@ -14,16 +15,18 @@ from .complementares import (
     decomposicao_variacao, defasagem_datas, delta_por_janela, erro_por_observaveis, ganho_da_localizacao,
     mape_na_faixa, sensibilidade_margem, tabela_janelas,
 )
-from .config import CONFIG
+from .config import CONFIG, FASES
 from .dados import adicionar_grupos, preparar_df
-from .divisoes import META_DIV, _anel, celulas_h3, dividir
+from .divisoes import META_DIV, _anel, celulas_h3, dividir, n_max_janelas
 from .estatistica import (
-    bootstrap_cluster_pareado, bootstrap_pareado, decidir, iaao, metricas, moran_i_pesos, quintis_previstos,
+    agregar_entre_execucoes, bootstrap_cluster_estat, bootstrap_cluster_pareado, bootstrap_pareado, decidir, iaao, metricas,
+    moran_i_pesos, quintis_previstos,
 )
 from .executor import executar_sem_tocar_duan
 from . import grafos as _grafos
 from .grafos import (
-    _classe_comparison, _copiar_para, _treinar_hetero, _treinar_homo, carregar_referencias_grafos, comparar_arestas, dados_para_hrn, fabrica_dataload, plano_grafos,
+    _arq_ckpt, _classe_comparison, _clusters, _copiar_para, _treinar_hetero, _treinar_homo, ape_sementes, carregar_referencias_grafos,
+    comparar_arestas, dados_para_hrn, fabrica_dataload, matriz_sementes, metricas_sementes, plano_grafos,
     preparar_hrn, reverter_alvo, salvar_referencia_grafos, sem_arestas,
 )
 from .modelos import (
@@ -333,7 +336,17 @@ def _referencia_das_gnns(verbose=True):
             prev[("temporal_movel", rep, "homo_euclidiano_sem_arestas", "GNN")] = p_sem
             linhas += [{"representacao": "homo_euclidiano", "teste_MAPE": mape(y, p_gnn), "val_MAPE": 20.0},
                        {"representacao": "homo_euclidiano_sem_arestas", "teste_MAPE": mape(y, p_sem), "val_MAPE": 20.0}]
+            if rep == 0:                                                  # a hetero tem 3 sementes; o registro guarda uma coluna por semente
+                _grafos.SEMENTES_GNN[("temporal_movel", 0, "hetero")] = pd.DataFrame(
+                    {0: p_gnn.to_numpy(), 1: p_gnn.to_numpy() * 1.01, 2: p_gnn.to_numpy() * 0.99}, index=idx)
             ref, cmp, abl = salvar_referencia_grafos(pasta, "temporal_movel", rep, sub, linhas, prev, prev_ref, res_ref, cfg)
+            _grafos.SEMENTES_GNN.pop(("temporal_movel", 0, "hetero"), None)
+            ex = pickle.load(open(Path(pasta) / "previsoes_execucao" / f"temporal_movel_{rep}_400.pkl", "rb"))
+            assert ex["divisao"] == "temporal_movel" and ex["repeticao"] == rep and ex["n_amostra"] == 400
+            assert ex["y"].index.equals(idx) and np.allclose(ex["y"].to_numpy(), y) and ex["cluster"].index.equals(idx)
+            assert set(ex["gnn"]) == {"hetero", "homo_euclidiano", "homo_euclidiano_sem_arestas"} and set(ex["ref"]) == {"R0_coords · LightGBM"}
+            assert ex["gnn"]["hetero"].shape == (100, 3 if rep == 0 else 1) and ex["gnn"]["homo_euclidiano"].shape == (100, 1)
+            assert ex["ref"]["R0_coords · LightGBM"].index.equals(idx) and np.allclose(ex["ref"]["R0_coords · LightGBM"][0].to_numpy(), p_ref.to_numpy())
             assert len(abl) == 1 and abl["variante"].iloc[0] == "homo_euclidiano"
             esp_a = mape(y, p_gnn) - mape(y, p_sem)
             da = abl["delta_MAPE_pp(com arestas - sem arestas)"].iloc[0]
@@ -350,6 +363,9 @@ def _referencia_das_gnns(verbose=True):
             assert lo < d < hi and lo > 0, "o IC deve conter a diferença e, aqui, excluir o zero"
             assert abs(cmp["teste_MAPE_GNN"].iloc[0] - cmp["teste_MAPE_referencia"].iloc[0] - d) < 0.01
             assert (ref["divisao"] == "temporal_movel").all() and (ref["repeticao"] == rep).all() and (ref["n_amostra"] == 400).all()
+        from .confirmatoria import carregar_execucoes
+        lidas = carregar_execucoes({"pasta_grafos": pasta})
+        assert sorted(e["repeticao"] for e in lidas) == [0, 1] and carregar_execucoes({"pasta_grafos": pasta + "/nao_existe"}) == []
         ref_todas, cmp_todas, abl_todas = carregar_referencias_grafos({"pasta_grafos": pasta})
         assert sorted(cmp_todas["repeticao"]) == [0, 0, 0, 1, 1, 1] and sorted(ref_todas["repeticao"]) == [0, 1]
         assert sorted(abl_todas["repeticao"]) == [0, 1]
@@ -422,6 +438,12 @@ def testes_grafos(verbose=True):
     pred, params = _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 5, 0, "cpu")
     assert set(pred["te"].index) == set(np.where(s_sub.to_numpy() == 2)[0]) and np.isfinite(pred["te"].to_numpy()).all()
     assert np.isfinite(reverter_alvo(pred["te"].to_numpy(), info)).all(); ok("GNN homogênea: busca, treino, ordem conferida, reversão")
+    p3, _ = _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 5, 0, "cpu", n_sementes=3)
+    assert len(p3["sementes"]) == 3 and all(x["te"].index.equals(pred["te"].index) for x in p3["sementes"])
+    assert np.allclose(p3["te"].to_numpy(), pred["te"].to_numpy()) and np.allclose(p3["sementes"][0]["te"].to_numpy(), pred["te"].to_numpy()), \
+        "a semente 0 com 3 sementes tem de reproduzir o resultado de uma semente só"
+    assert not np.allclose(p3["sementes"][0]["te"].to_numpy(), p3["sementes"][1]["te"].to_numpy()), "sementes diferentes, previsões diferentes"
+    ok("GNN homogênea com 3 sementes: a busca roda uma vez, a semente 0 reproduz o resultado anterior e as outras diferem")
     _retomada_do_treino_final(lambda: _treinar_homo(tr_g, val_g, test_g, None, ordem, s_sub.to_numpy(), info["alvo_escalado"], 2, 3, 12, 50, 0, "cpu"), 6)
     ok("GNN homogênea: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
     # ablação sem arestas: mesmos nós e variáveis, nenhuma aresta; cada imóvel depende só das próprias variáveis
@@ -458,6 +480,9 @@ def testes_grafos(verbose=True):
         ds[["train_subgs", "val_subgs", "test_subgs"][int(d.loc[r, "split_type"])]].append(data)
     pred, params = _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 3, 16, 0, "cpu")
     assert len(pred["te"]) == int((s_sub == 2).sum()); ok("HeteroRoadNet: busca, treino, ordem das previsões conferida (shuffle=False)")
+    ph, _ = _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 3, 16, 0, "cpu", n_sementes=2)
+    assert len(ph["sementes"]) == 2 and np.allclose(ph["te"].to_numpy(), pred["te"].to_numpy()), "hetero: semente 0 igual ao resultado de uma semente"
+    assert not np.allclose(ph["sementes"][0]["te"].to_numpy(), ph["sementes"][1]["te"].to_numpy()); ok("HeteroRoadNet com 2 sementes")
     _retomada_do_treino_final(lambda: _treinar_hetero(ds, s_sub.to_numpy(), info["alvo_escalado"], 2, 2, 6, 50, 16, 0, "cpu"), 4)
     ok("HeteroRoadNet: treino final interrompido e retomado do checkpoint reproduz o treino contínuo")
     _leitura_do_graph_json(na, esc, xy, d, feats, rng, ok)
@@ -640,9 +665,205 @@ def _espelho_no_drive(ok):
     ok("Optuna e checkpoints: trabalho local, espelho no Drive depois de cada trial, retomada em sessão nova, Drive fora do ar e banco estragado")
 
 
+def testes_confirmatorio(verbose=True):
+    # Fase confirmatória do PROTOCOLO.md: janelas, estatística entre execuções, sementes, clusters H3 e análise H1 a H3 (sem torch, rápido)
+    import pickle
+    from . import confirmatoria as cf
+    from .config import preparar_pastas
+    from .saidas import config_json, versao_do_codigo
+    ok = lambda n: print("  ok:", n) if verbose else None
+    df = _cidade_teste(n_coords=2000, por_coord=3, seed=3)           # 6.000 linhas
+    base = dict(CONFIG, taxas=(0.7, 0.1, 0.2), col_data="data", seed=10)
+    n = len(df)
+    # janelas: o padrão não muda; com janela_frac = 0,05 cabem 10 janelas de teste e o treino nunca fica abaixo de 30%
+    s0 = dividir(df, "temporal_movel", base, 10)
+    assert (s0 == 2).sum() == int(n * 0.1) and (s0 == 1).sum() == int(n * 0.1), "padrão: janela de 10% e validação de 10%"
+    for k in range(6):
+        dividir(df, "temporal_movel", base, 10 + k)
+    try:
+        dividir(df, "temporal_movel", base, 16); raise AssertionError("o padrão tem de parar na repetição 6")
+    except ValueError as e:
+        assert "no máximo 6" in str(e)
+    cfg5 = dict(base, janela_frac=0.05)
+    for k in range(10):
+        sk = dividir(df, "temporal_movel", cfg5, 10 + k)
+        assert (sk == 2).sum() == int(n * 0.05) and (sk == 1).sum() == int(n * 0.10) and (sk == 0).sum() >= int(0.4 * n) - 1, k
+        ordem = df.sort_values("data", kind="stable").index
+        assert df.loc[sk[sk == 0].index, "data"].max() <= df.loc[sk[sk == 1].index, "data"].min() <= df.loc[sk[sk == 1].index, "data"].max() \
+            <= df.loc[sk[sk == 2].index, "data"].min(), "treino < validação < teste no tempo"
+    assert n_max_janelas(n, int(n * 0.05), int(n * 0.10)) == 12
+    try:
+        dividir(df, "temporal_movel", cfg5, 22); raise AssertionError("a repetição 12 não cabe")
+    except ValueError as e:
+        assert "no máximo 12" in str(e)
+    ok("janelas: padrão idêntico ao anterior, 10 janelas de 5% com treino >= 40%, erro na 13ª")
+    # a fase confirmatória troca as janelas, as sementes, a métrica e os clusters, e não mistura pastas com a exploratória
+    c = dict(CONFIG, **FASES["confirmatorio"])
+    assert c["janela_frac"] == 0.05 and c["grafos_sementes"] == 3 and c["metrica_primaria"] == "MdAPE" and c["bootstrap_cluster"] == "h3"
+    assert len(c["grafos_repeticoes"]) == 10 and c["grafos_repeticoes_por_divisao"]["blocos_h3"] == [0, 1, 2]
+    plano = plano_grafos(c)
+    assert sum(1 for d, r, v in plano if v == "hetero" and d == "temporal_movel") == 10 and sum(1 for d, r, v in plano if v == "hetero" and d == "blocos_h3") == 3
+    assert len(plano) == (7 * 10 + 7 * 3) if len(c["grafos_variantes"]) == 7 else True
+    with tempfile.TemporaryDirectory() as t:
+        pc = dict(CONFIG, modo="completo", fase="confirmatorio", pasta_saida=t + "/r", pasta_grafos=t + "/g", pasta_saidas=t + "/s", usar_drive=False)
+        preparar_pastas(pc); preparar_pastas(pc)
+        assert pc["pasta_grafos"].endswith("g_confirmatorio") and pc["pasta_saidas"].endswith("s_confirmatorio") and pc["pasta_saida"] == t + "/r", pc
+        pe = dict(CONFIG, modo="completo", fase="exploratorio", pasta_saida=t + "/r2", pasta_grafos=t + "/g2", pasta_saidas=t + "/s2", usar_drive=False)
+        preparar_pastas(pe)
+        assert pe["pasta_grafos"] == t + "/g2" and pe["pasta_saidas"] == t + "/s2", "a exploratória não muda de pasta"
+        pf = dict(CONFIG, modo="fumaca", fase="confirmatorio", pasta_saida=t + "/r3", pasta_grafos=t + "/g3", pasta_saidas=t + "/s3", usar_drive=False)
+        preparar_pastas(pf); preparar_pastas(pf)
+        assert pf["pasta_grafos"].endswith("g3_confirmatorio_fumaca") and pf["pasta_saida"].endswith("r3_fumaca"), pf["pasta_grafos"]
+    ok("fase confirmatória: parâmetros, plano (10 janelas, 3 blocos) e pastas separadas, sem sufixo duplicado")
+    # estatística: média e mediana por cluster, com sementes, contra valores conhecidos
+    rng = np.random.default_rng(0)
+    m = 600
+    cl = np.repeat(np.arange(120), 5)
+    a = np.abs(rng.normal(0.20, 0.05, (m, 3))); b = a - 0.03 + rng.normal(0, 0.005, (m, 3))
+    r = bootstrap_cluster_estat([(a, b)], cl, "media", n=800)
+    assert abs(r["delta"] - (a.mean(axis=1) - b.mean(axis=1)).mean()) < 1e-12 and r["ic95"][0] > 0 and r["p"] < 0.01 and r["n_clusters"] == 120
+    r = bootstrap_cluster_estat([(a, b)], cl, "mediana", n=800)
+    esp = np.mean([np.median(a[:, j]) - np.median(b[:, j]) for j in range(3)])
+    assert abs(r["delta"] - esp) < 1e-12 and r["ic95"][0] > 0 and r["p"] < 0.01
+    r2 = bootstrap_cluster_estat([(a[:, 0], b[:, 0])], cl, "mediana", n=800)
+    assert abs(r2["delta"] - (np.median(a[:, 0]) - np.median(b[:, 0]))) < 1e-12, "vetor = matriz de uma coluna"
+    r3 = bootstrap_cluster_estat([(a, a)], cl, "mediana", n=800)
+    assert r3["delta"] == 0 and r3["ic95"][0] <= 0 <= r3["ic95"][1] and r3["p"] > 0.5
+    rr = bootstrap_cluster_estat([(a, b), (b, b)], cl, "media", n=800)
+    assert abs(rr["delta"] - 0.5 * (a.mean(axis=1) - b.mean(axis=1)).mean()) < 1e-12, "com dois pares, média dos pares"
+    ok("bootstrap por cluster: média e mediana com sementes, vetor, par idêntico e média de pares")
+    # inferência entre execuções
+    d = np.array([1.0, 1.4, 0.8, 1.1, 1.2, 0.9, 1.3, 1.0, 1.1, 1.2])
+    ag = agregar_entre_execucoes(d, n=4000)
+    ep = d.std(ddof=1) / np.sqrt(len(d))
+    assert abs(ag["delta"] - d.mean()) < 1e-12 and abs(ag["dp"] - d.std(ddof=1)) < 1e-12 and ag["n_positivas"] == 10 and ag["n_execucoes"] == 10
+    assert ag["ic95"][0] > 0 and ag["p"] < 0.01 and ag["p_t"] < 1e-4 and abs(ag["ic95_t"][1] - ag["ic95_t"][0] - 2 * 2.2622 * ep) < 1e-3
+    ag0 = agregar_entre_execucoes([0.5, -0.5, 0.3, -0.3, 0.1, -0.1], n=4000)
+    assert ag0["ic95"][0] < 0 < ag0["ic95"][1] and ag0["p"] > 0.5 and ag0["n_positivas"] == 3
+    um = agregar_entre_execucoes([0.7], n=100)
+    assert um["delta"] == 0.7 and np.isnan(um["dp"]) and np.isnan(um["p_t"])
+    ok("inferência entre execuções: média, desvio, IC e p por bootstrap e por t, uma execução só")
+    # métricas, matriz e APE por semente
+    y = np.array([100., 200., 300., 400.]); P = pd.DataFrame({0: [110., 180., 300., 440.], 1: [90., 220., 330., 360.]})
+    mm, dp = metricas_sementes(y, P)
+    ms = [metricas(y, P[c].to_numpy()) for c in P.columns]
+    assert abs(mm["MAPE"] - np.mean([x["MAPE"] for x in ms])) < 1e-12 and abs(dp - np.std([x["MAPE"] for x in ms], ddof=1)) < 1e-12
+    assert metricas_sementes(y, P[[0]])[1] == 0.0 and ape_sementes(y, P).shape == (4, 2)
+    _grafos.SEMENTES_GNN[("d", 0, "v")] = P.set_index(pd.RangeIndex(4))
+    ok_prev = pd.Series(P[0].to_numpy(), index=pd.RangeIndex(4))
+    assert matriz_sementes(("d", 0, "v"), ok_prev).shape == (4, 2)
+    assert matriz_sementes(("d", 0, "v"), ok_prev + 1).shape == (4, 1), "previsão de outra execução: usa só a recebida"
+    assert matriz_sementes(("d", 9, "v"), ok_prev).shape == (4, 1)
+    _grafos.SEMENTES_GNN.pop(("d", 0, "v"))
+    ok("métricas, matriz e APE por semente; registro desconfiado de resto de outra execução")
+    # clusters: coordenada (padrão) e célula H3 r8
+    sub = df.iloc[:300]
+    c0 = _clusters(sub, dict(bootstrap_cluster="coord")); c8 = _clusters(sub, dict(bootstrap_cluster="h3", bootstrap_h3_res=8))
+    assert c0.nunique() == sub["grupo_coord"].nunique() and c8.nunique() <= c0.nunique() and (c8.index == sub.index).all()
+    assert (c8.to_numpy() == celulas_h3(sub, 8)).all() and _clusters(sub).nunique() == c0.nunique()
+    ok("clusters do bootstrap: coordenada por padrão e célula H3 de resolução 8 sob pedido")
+    # análise H1 a H3 com previsões sintéticas de diferença conhecida
+    def execucao(div, rep, bias, rng):
+        nn = 400
+        idx = pd.RangeIndex(nn)
+        y = pd.Series(np.exp(rng.normal(12, 0.4, nn)), index=idx)
+        cl = pd.Series(np.repeat(np.arange(nn // 4), 4), index=idx)
+        erro = lambda dp: y * (1 + rng.normal(0, dp, nn)) 
+        gnn = {"hetero": pd.concat([erro(0.20 + bias["hetero"]).rename(0), erro(0.20 + bias["hetero"]).rename(1)], axis=1),
+               "homo_euclidiano": erro(0.20 + bias["com"]).to_frame(0), "homo_euclidiano_sem_arestas": erro(0.20).to_frame(0),
+               "homo_euclidiano_poi": erro(0.20 + bias["com"]).to_frame(0), "homo_euclidiano_poi_sem_arestas": erro(0.20).to_frame(0)}
+        ref = {cf.REF_R0: erro(0.20).to_frame(0)}
+        return {"divisao": div, "repeticao": rep, "n_amostra": nn, "y": y, "cluster": cl, "gnn": gnn, "ref": ref}
+    rng = np.random.default_rng(5)
+    exs = [execucao("temporal_movel", k, dict(hetero=0.0, com=0.10), rng) for k in range(8)] + \
+          [execucao("blocos_h3", k, dict(hetero=0.0, com=0.10), rng) for k in range(3)]
+    cfgc = dict(CONFIG, metrica_primaria="MdAPE", n_boot=600, seed=0, margem_equiv_pp=0.25)
+    por_ex, res = cf.analise_confirmatoria(cfgc, exs, n_boot=600)
+    assert set(res["hipotese"]) == {"H1", "H2", "H3"} and set(res["metrica"]) == {"MdAPE", "MAPE"}
+    assert len(por_ex) == 2 * 3 * (8 + 3), len(por_ex)
+    prim = res[(res.metrica == "MdAPE") & (res.divisao == "temporal_movel")]
+    assert prim["confirmatoria"].all() and prim["p_holm"].notna().all()
+    assert not res[res.divisao == "blocos_h3"]["confirmatoria"].any() and (res[res.divisao == "blocos_h3"]["decisao"] == "descritivo").all()
+    assert not res[res.metrica == "MAPE"]["confirmatoria"].any()
+    h3_ = prim.set_index("hipotese").loc["H3"]
+    assert h3_["delta_medio_pp"] > 4 and h3_["n_execucoes_delta_positivo"] == 8 and h3_["decisao"] == "diferente", h3_.to_dict()
+    h1_ = prim.set_index("hipotese").loc["H1"]
+    assert abs(h1_["delta_medio_pp"]) < 3 and h1_["n_execucoes"] == 8
+    # a ordem das linhas das previsões não pode importar: embaralha o índice de uma execução e confere o mesmo delta
+    ex2 = dict(exs[0]); emb = np.random.default_rng(1).permutation(400)
+    ex2["gnn"] = {k: v.iloc[emb] for k, v in exs[0]["gnn"].items()}; ex2["ref"] = {k: v.iloc[emb] for k, v in exs[0]["ref"].items()}
+    a1 = cf.delta_da_execucao(exs[0], cf.HIPOTESES["H3"][1], "MdAPE", 300); a2 = cf.delta_da_execucao(ex2, cf.HIPOTESES["H3"][1], "MdAPE", 300)
+    assert abs(a1["delta_pp"] - a2["delta_pp"]) < 1e-9, "alinhamento por índice, não por posição"
+    # H3 com poucas execuções (< 6) fica descritiva mesmo na métrica primária
+    _, res5 = cf.analise_confirmatoria(cfgc, [e for e in exs if e["divisao"] == "temporal_movel"][:4], n_boot=300)
+    assert not res5["confirmatoria"].any() and (res5["decisao"] == "descritivo").all()
+    ok("análise H1 a H3: diferença conhecida recuperada, Holm só na primária/temporal, blocos H3 e poucas execuções descritivos, alinhamento por índice")
+    # arquivos de saída lidos de pickles no cache
+    with tempfile.TemporaryDirectory() as t:
+        pg = Path(t) / "g"; (pg / "previsoes_execucao").mkdir(parents=True)
+        for e in exs[:8]:
+            pickle.dump(e, open(pg / "previsoes_execucao" / f"{e['divisao']}_{e['repeticao']}_400.pkl", "wb"))
+        cc = dict(cfgc, pasta_grafos=str(pg), pasta_saidas=str(Path(t) / "s"))
+        pe_, rs = cf.escrever_confirmatoria(cc)
+        for f in ("confirmatoria_por_execucao.csv", "confirmatoria_H1_H3.csv", "confirmatoria_H1_H3.md"):
+            assert (Path(t) / "s" / f).exists(), f
+        assert len(pd.read_csv(Path(t) / "s" / "confirmatoria_H1_H3.csv")) == len(rs) == 6
+        assert "H3" in (Path(t) / "s" / "confirmatoria_H1_H3.md").read_text(encoding="utf-8")
+        vazio = dict(cc, pasta_grafos=str(Path(t) / "nada"))
+        assert cf.escrever_confirmatoria(vazio)[1].empty
+    ok("confirmatoria_*.csv/.md gravados a partir de previsoes_execucao/*.pkl; sem cache, não quebra")
+    # entrega da fase confirmatória e desvio de executar() para ela
+    import zipfile
+    from types import SimpleNamespace
+    from . import pipeline as pl
+    guardado_cfg = dict(pl.CONFIG)
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            pg = Path(t) / "g"; (pg / "previsoes_execucao").mkdir(parents=True); (pg / "resultados_grafos").mkdir(); (pg / "referencia_tabular").mkdir()
+            pickle.dump(exs[0], open(pg / "previsoes_execucao" / "temporal_movel_0_400.pkl", "wb"))
+            pickle.dump(("x",), open(pg / "resultados_grafos" / "temporal_movel_0_homo_euclidiano.pkl", "wb"))
+            (Path(t) / "s").mkdir(); (Path(t) / "s" / "confirmatoria_H1_H3.md").write_text("oi"); (Path(t) / "s" / "lixo.bin").write_bytes(b"1")
+            pl.CONFIG.update(pasta_saida=t + "/r", pasta_grafos=str(pg), pasta_saidas=str(Path(t) / "s"))
+            Path(t, "r").mkdir()
+            pl.etapa_entrega_confirmatoria(SimpleNamespace(TAB_GRAFOS=pd.DataFrame({"a": [1]}), REF_GRAFOS=pd.DataFrame(),
+                                                           CMP_GRAFOS=pd.DataFrame(), ARESTAS_GRAFOS=pd.DataFrame()))
+            nomes = set(zipfile.ZipFile(Path(t) / "r" / "entrega_confirmatoria.zip").namelist())
+            assert {"config.json", "saidas/confirmatoria_H1_H3.md", "previsoes_execucao/temporal_movel_0_400.pkl", "resultados_grafos.csv",
+                    "resultados_grafos/temporal_movel_0_homo_euclidiano.pkl"} <= nomes and "saidas/lixo.bin" not in nomes, nomes
+            cj = json.loads(zipfile.ZipFile(Path(t) / "r" / "entrega_confirmatoria.zip").read("config.json"))
+            assert cj["protocolo"]["fase"] == "confirmatorio" and "codigo" in cj
+        chamadas = []
+        original = pl.executar_confirmatorio
+        pl.executar_confirmatorio = lambda sob=None: chamadas.append(sob) or "fase confirmatória"
+        try:
+            assert pl.executar({"fase": "confirmatorio", "modo": "completo"}) == "fase confirmatória" and chamadas == [{"fase": "confirmatorio", "modo": "completo"}]
+        finally:
+            pl.executar_confirmatorio = original
+    finally:
+        pl.CONFIG.clear(); pl.CONFIG.update(guardado_cfg)
+    ok("entrega_confirmatoria.zip (config, CSVs e md, pickles de previsões e resultados) e desvio de executar(fase=confirmatorio)")
+    # config.json leva o commit do código
+    cj = config_json(dict(a=1), {"fase": "confirmatorio"})
+    assert cj["protocolo"]["fase"] == "confirmatorio" and cj["config"] == {"a": 1} and "versoes" in cj and isinstance(cj["codigo"], dict)
+    v = versao_do_codigo()
+    assert v == {} or (len(v["commit"]) == 40 and isinstance(v["arvore_limpa"], bool))
+    ok("config.json: bloco 'codigo' com o hash do commit (vazio fora de um repositório)")
+    # nome dos checkpoints por semente
+    from .grafos import ESTUDO_OPTUNA
+    guardado = dict(ESTUDO_OPTUNA)
+    try:
+        ESTUDO_OPTUNA.update(storage="sqlite:///x.db", pasta="/tmp/zz", nome="grafo_hetero")
+        assert _arq_ckpt(0).name == "grafo_hetero.pt" and _arq_ckpt(2).name == "grafo_hetero_s2.pt"
+    finally:
+        ESTUDO_OPTUNA.clear(); ESTUDO_OPTUNA.update(guardado)
+    ok("checkpoints por semente: semente 0 com o nome de sempre, as outras com _s<k>")
+    print("testes_confirmatorio: todos passaram")
+
+
 if __name__ == "__main__":
     registrar_modelos(CONFIG)
     testes_v5()
     testes_itens_2_9()
+    testes_confirmatorio()
     if CONFIG.get("rodar_grafos"):
         testes_grafos()

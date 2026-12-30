@@ -33,6 +33,8 @@ As versões anteriores à v5 não foram guardadas, e os notebooks estão sem out
 3. O perfil `fortaleza` precisa do CSV `dados_abertos_itbi_transacoes_imobiliarias.csv` (dados abertos da Prefeitura de Fortaleza), na pasta `content/` ou na pasta do notebook.
 4. A seção 9 (GNNs R3 a R5) precisa de GPU e usa o código do [HeteroRoadNet](https://github.com/ArmonGo/HeteroRoadNet), que o notebook clona em um commit fixo.
 
+5. A fase confirmatória do `PROTOCOLO.md` roda só as GNNs e a referência tabular, com 10 janelas temporais de 5%, 3 partições por blocos H3 e 3 sementes por GNN: `python rodar.py --modo completo --fase confirmatorio`. O notebook já vem com `"fase": "confirmatorio"` em `OPCOES`; para repetir a exploratória, tire essa chave. Ela usa pastas próprias (`grafos_cache_confirmatorio` e `saidas_confirmatorio`), grava `confirmatoria_H1_H3.csv` e `.md` e gera `entrega_confirmatoria.zip`. Só deve rodar depois que o orientador aprovar o protocolo.
+
 Os dados e os resultados das execuções não ficam no repositório.
 
 ## Créditos

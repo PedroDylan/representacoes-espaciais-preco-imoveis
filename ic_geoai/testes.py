@@ -38,6 +38,10 @@ from .representacoes import (
 )
 
 
+# Os testes montam a própria configuração a partir do CONFIG global, que na fase confirmatória já traz janelas de 5%, clusters H3 e 3 sementes.
+# Estes valores fixam o comportamento padrão para que o resultado do teste não dependa da fase em que o fluxo está.
+_NEUTRO = dict(janela_frac=None, min_treino_frac=0.3, bootstrap_cluster="coord", bootstrap_h3_res=8, grafos_sementes=1, metrica_primaria="MAPE")
+
 # Testes de divisões, codificação, baselines, R6, estatística, IAAO e Moran (dados sintéticos; rodam em segundos)
 def _cidade_teste(n_coords=900, por_coord=3, seed=0, ruido=0.1):
     rng = np.random.default_rng(seed)
@@ -54,7 +58,7 @@ def _cidade_teste(n_coords=900, por_coord=3, seed=0, ruido=0.1):
 
 
 def testes_v5(verbose=True):
-    cfg = dict(CONFIG, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=1, buffer_h3_res=9, te_folds="agrupado",
+    cfg = dict(CONFIG, **_NEUTRO, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=1, buffer_h3_res=9, te_folds="agrupado",
                cols_atributos=["area_m2", "idade_anos"], col_unidade="bairro", n_boot=300, seed=1,
                corte_quantis_apos_split=True, grupo_coord=True, duan_smearing=True, r6_componente_conexa=True,
                r6_treino_mesmo_procedimento=True)
@@ -172,7 +176,7 @@ def testes_v5(verbose=True):
 
 # Testes sintéticos das análises complementares (rodam em segundos)
 def testes_itens_2_9():
-    cfg = dict(CONFIG, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=0, te_folds="agrupado", cols_atributos=["area_m2", "idade_anos"],
+    cfg = dict(CONFIG, **_NEUTRO, taxas=(0.7, 0.1, 0.2), h3_res_blocos=7, buffer_h3_k=0, te_folds="agrupado", cols_atributos=["area_m2", "idade_anos"],
                col_unidade="bairro", n_boot=300, seed=1, corte_quantis_apos_split=True, grupo_coord=True, n_repeticoes=3,
                divisoes=["temporal_movel"], sens_modelos=["LightGBM"], sens_divisoes=["temporal_movel", "blocos_h3"], sens_n_rep=2)
     d = _cidade_teste(n_coords=900, por_coord=3, seed=4)
@@ -315,7 +319,7 @@ def _retomada_do_treino_final(treinar, chamada_que_cai):
 def _referencia_das_gnns(verbose=True):
     # Referência tabular e diferença GNN - tabular: valor conhecido, gravação, releitura e junção das repetições (não usa torch).
     rng = np.random.default_rng(3)
-    cfg = dict(CONFIG, seed=1, n_boot=300)
+    cfg = dict(CONFIG, **_NEUTRO, seed=1, n_boot=300)
     mape = lambda y, p: float(np.mean(np.abs(y - p.to_numpy()) / y) * 100)
     with tempfile.TemporaryDirectory() as pasta:
         for rep, com_cluster in ((0, True), (1, False)):                # a repetição 1 não tem grupo_coord
@@ -373,6 +377,18 @@ def _referencia_das_gnns(verbose=True):
         assert len(vazio) == 3 and all(t.empty for t in vazio)
         pc = pd.Series([1.0, 2.0]); sub0 = pd.DataFrame({"preco": [1.0, 1.0]})
         assert comparar_arestas({("a", 0, "homo_euclidiano", "GNN"): pc}, sub0, cfg).empty    # sem a versão sem arestas, nada a comparar
+    with tempfile.TemporaryDirectory() as pasta2:                        # clusters H3 (fase confirmatória): a subamostra tem lat e lon
+        n = 400
+        sub = pd.DataFrame({"preco": rng.uniform(1000, 5000, n), "lat": rng.uniform(-3.85, -3.70, n), "lon": rng.uniform(-38.60, -38.45, n)},
+                           index=np.arange(n))
+        idx = sub.index[-100:]; y = sub.loc[idx, "preco"].to_numpy()
+        p_gnn = pd.Series(y * rng.normal(1, 0.30, 100), index=idx); p_ref = pd.Series(y * rng.normal(1, 0.15, 100), index=idx)
+        res_ref = pd.DataFrame([{"divisao": "pronta", "repeticao": 0, "representacao": "R0_coords", "modelo": "LightGBM", "teste_MAPE": mape(y, p_ref)}])
+        salvar_referencia_grafos(pasta2, "blocos_h3", 0, sub, [{"representacao": "hetero", "teste_MAPE": mape(y, p_gnn), "val_MAPE": 20.0}],
+                                 {("blocos_h3", 0, "hetero", "GNN"): p_gnn}, {("pronta", 0, "R0_coords", "LightGBM"): p_ref}, res_ref,
+                                 dict(cfg, bootstrap_cluster="h3", bootstrap_h3_res=8))
+        ex = pickle.load(open(Path(pasta2) / "previsoes_execucao" / "blocos_h3_0_400.pkl", "rb"))
+        assert (ex["cluster"].to_numpy() == celulas_h3(sub.loc[idx], 8)).all() and ex["cluster"].nunique() > 1
     if verbose:
         print("  ok: referência tabular, diferença GNN - tabular e efeito das arestas: valores, gravação, releitura e junção das repetições")
 
@@ -406,7 +422,7 @@ def testes_grafos(verbose=True):
     except Exception as e:
         print("testes_grafos pulado (dependências do HeteroRoadNet ausentes):", e); return
     ok = lambda n: print("  ok:", n) if verbose else None
-    cfg = dict(CONFIG, cols_atributos=["area_m2", "idade_anos"], taxas=(0.7, 0.1, 0.2), seed=1, modo="fumaca")
+    cfg = dict(CONFIG, **_NEUTRO, cols_atributos=["area_m2", "idade_anos"], taxas=(0.7, 0.1, 0.2), seed=1, modo="fumaca")
     df = _cidade_teste(n_coords=500, por_coord=2, seed=5)
     s = dividir(df, "grupo_coord", cfg, 1)
     sub, s_sub = dados_para_hrn(df, s, cfg, 600, seed=1)
@@ -673,7 +689,7 @@ def testes_confirmatorio(verbose=True):
     from .saidas import config_json, versao_do_codigo
     ok = lambda n: print("  ok:", n) if verbose else None
     df = _cidade_teste(n_coords=2000, por_coord=3, seed=3)           # 6.000 linhas
-    base = dict(CONFIG, taxas=(0.7, 0.1, 0.2), col_data="data", seed=10)
+    base = dict(CONFIG, **_NEUTRO, taxas=(0.7, 0.1, 0.2), col_data="data", seed=10)
     n = len(df)
     # janelas: o padrão não muda; com janela_frac = 0,05 cabem 10 janelas de teste e o treino nunca fica abaixo de 30%
     s0 = dividir(df, "temporal_movel", base, 10)
@@ -777,7 +793,7 @@ def testes_confirmatorio(verbose=True):
     rng = np.random.default_rng(5)
     exs = [execucao("temporal_movel", k, dict(hetero=0.0, com=0.10), rng) for k in range(8)] + \
           [execucao("blocos_h3", k, dict(hetero=0.0, com=0.10), rng) for k in range(3)]
-    cfgc = dict(CONFIG, metrica_primaria="MdAPE", n_boot=600, seed=0, margem_equiv_pp=0.25)
+    cfgc = dict(CONFIG, **{**_NEUTRO, "metrica_primaria": "MdAPE"}, n_boot=600, seed=0, margem_equiv_pp=0.25)
     por_ex, res = cf.analise_confirmatoria(cfgc, exs, n_boot=600)
     assert set(res["hipotese"]) == {"H1", "H2", "H3"} and set(res["metrica"]) == {"MdAPE", "MAPE"}
     assert len(por_ex) == 2 * 3 * (8 + 3), len(por_ex)
@@ -842,6 +858,50 @@ def testes_confirmatorio(verbose=True):
     finally:
         pl.CONFIG.clear(); pl.CONFIG.update(guardado_cfg)
     ok("entrega_confirmatoria.zip (config, CSVs e md, pickles de previsões e resultados) e desvio de executar(fase=confirmatorio)")
+    # na fase confirmatória, uma falha ao gravar as previsões por execução para a execução; na exploratória continua só avisando
+    orig = (_grafos.preparar_hrn, _grafos.construir_hrn, _grafos.executar_sem_tocar_duan, _grafos.ModeloGrafo.ajustar_e_prever, _grafos.salvar_referencia_grafos)
+    guardado_opt = dict(_grafos.ESTUDO_OPTUNA)               # rodar_grafos aponta o estudo do Optuna para um banco temporário: não pode vazar para os testes seguintes
+    try:
+        def falso(self, dados, sub, s_sub, cfg, seed, device=None):
+            alvo = sub[cfg["col_alvo"]]
+            sem = [{"pred_val": alvo[(s_sub == 1).to_numpy()] * 1.1, "pred_te": alvo[(s_sub == 2).to_numpy()] * (0.9 + 0.01 * k)} for k in range(2)]
+            return {"pred_val": sem[0]["pred_val"], "pred_te": sem[0]["pred_te"], "sementes": sem, "params": {}}
+        def quebra(*a, **k):
+            raise KeyError("lat")
+        _grafos.preparar_hrn = lambda *a, **k: None
+        _grafos.construir_hrn = lambda *a, **k: {"s": None}
+        _grafos.executar_sem_tocar_duan = lambda *a, **k: (pd.DataFrame(), {})
+        _grafos.ModeloGrafo.ajustar_e_prever = falso
+        _grafos.salvar_referencia_grafos = quebra
+        cfg_r = dict(CONFIG, **{**_NEUTRO, "grafos_sementes": 2}, cols_atributos=["area_m2", "idade_anos"], taxas=(0.7, 0.1, 0.2), seed=1,
+                     modo="fumaca", grafo_max_linhas=600, h3_resolucoes=[9])
+        dfr = _cidade_teste(n_coords=500, por_coord=2, seed=5)
+        for fase, deve_parar in (("exploratorio", False), ("confirmatorio", True)):
+            with tempfile.TemporaryDirectory() as t:
+                parou = False
+                try:
+                    with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                        _grafos.rodar_grafos(dfr, dict(cfg_r, fase=fase), {}, {}, "grupo_coord", 0, variantes=["homo_euclidiano"], pasta=t)
+                except KeyError:
+                    parou = True
+                assert parou == deve_parar, (fase, parou)
+                assert len(list((Path(t) / "resultados_grafos").glob("*.pkl"))) == 1, "a variante terminada fica salva mesmo quando a gravação da referência falha"
+    finally:
+        (_grafos.preparar_hrn, _grafos.construir_hrn, _grafos.executar_sem_tocar_duan, _grafos.ModeloGrafo.ajustar_e_prever, _grafos.salvar_referencia_grafos) = orig
+        _grafos.ESTUDO_OPTUNA.clear(); _grafos.ESTUDO_OPTUNA.update(guardado_opt)
+    ok("rodar_grafos: falha ao gravar a referência para a execução na fase confirmatória e só avisa na exploratória; a variante pronta fica salva")
+    # os testes do fluxo não podem depender da fase: rodam com o CONFIG no estado da fase confirmatória, como no Colab
+    guardado = dict(CONFIG)
+    try:
+        CONFIG.update(FASES["confirmatorio"])
+        assert CONFIG["bootstrap_cluster"] == "h3" and CONFIG["janela_frac"] == 0.05
+        _referencia_das_gnns(False); _plano_das_gnns(False)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            testes_v5(False); testes_itens_2_9()
+    finally:
+        CONFIG.clear(); CONFIG.update(guardado)
+    ok("testes do fluxo (referência das GNNs, plano, v5 e itens 2 a 9) passam com o CONFIG no estado da fase confirmatória")
     # config.json leva o commit do código
     cj = config_json(dict(a=1), {"fase": "confirmatorio"})
     assert cj["protocolo"]["fase"] == "confirmatorio" and cj["config"] == {"a": 1} and "versoes" in cj and isinstance(cj["codigo"], dict)

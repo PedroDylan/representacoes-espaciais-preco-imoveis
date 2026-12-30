@@ -689,8 +689,10 @@ def rodar_grafos(df, cfg, representacoes, modelos, divisao, rep_i, variantes=Non
     res_ref, prev_ref = executar_sem_tocar_duan(sub, cfg_ref, reps, modelos, comb)
     try:
         res_ref = salvar_referencia_grafos(pasta, divisao, rep_i, sub, linhas, prev, prev_ref, res_ref, cfg)[0]
-    except Exception as e:                                # a comparação é complementar: não derruba uma execução de horas
-        print(f"    referência tabular não salva ({type(e).__name__}: {e})")
+    except Exception as e:
+        if cfg.get("fase") == "confirmatorio":            # sem as previsões por execução não há análise H1 a H3: para aqui; o que terminou fica salvo
+            raise
+        print(f"    referência tabular não salva ({type(e).__name__}: {e})")   # na exploratória a comparação é complementar e não derruba uma execução de horas
     return pd.DataFrame(linhas), prev, prev_ref, res_ref
 
 
